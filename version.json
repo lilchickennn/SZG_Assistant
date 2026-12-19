@@ -1,6 +1,6 @@
 {
-  "version": "2.1.1",
-  "note": "內建 GitHub 自動更新來源（免填帳號／Repo），新增亮燈提醒與「發現新版自動更新」開關",
+  "version": "2.1.2",
+  "note": "新增「隊伍／地圖／Boss」唯讀探測工具與 API 側錄（自動遮蔽 12 碼邀請碼），供巡邏打 Boss 功能前置收集",
   "url": "https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js",
   "cdnUrl": "https://cdn.jsdelivr.net/gh/lilchickennn/SZG_Assistant@main/szg-helper.user.js",
   "pagesUrl": "https://lilchickennn.github.io/SZG_Assistant/szg-helper.user.js"

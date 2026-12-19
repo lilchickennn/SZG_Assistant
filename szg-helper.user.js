@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         上漲谷 小幫手
 // @namespace    local.szg08.market-hub
-// @version      2.1.1
-// @description  v2.1.1 雙模組整合：內建 GitHub 自動更新來源（lilchickennn/SZG_Assistant，免手動輸入帳號與 Repo），支援新版亮燈提醒與一鍵／自動更新重整（Raw 優先，CSP 或異常自動走 jsDelivr／GitHub Pages 第二路徑）。
+// @version      2.1.2
+// @description  v2.1.2 雙模組整合：新增「隊伍／地圖／Boss」唯讀探測工具與被動 API 請求側錄（支援試查 includeBossRespawns JSON 與敏感欄位／12碼邀請碼自動遮蔽），作為「巡邏打 Boss＋自動回隊」前置收集版。
 // @match        https://play.szg08.com/game/*
 // @match        https://play.szg08.com/game*
 // @updateURL    https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js
@@ -19,7 +19,7 @@
   /* ==========================================================================
    * 0. 內建自動更新引導器（Self-Bootstrap：現況快取直載 ＋ jsDelivr／GitHub Pages 第二路徑）
    * ========================================================================== */
-  const FILE_VERSION = '2.1.1';
+  const FILE_VERSION = '2.1.2';
   const UPDATE_CACHE_KEY = 'szg_hub_cached_code_v1';
   const UPDATE_META_KEY = 'szg_hub_update_meta_v1';
   const DEFAULT_UPDATE_CONFIG = {
@@ -177,7 +177,7 @@
   /* ==========================================================================
    * 1. 常數與對照表（v1.1 對齊自由市場篩選選單與背包顯示名稱）
    * ========================================================================== */
-  const VERSION = '2.1.1';
+  const VERSION = '2.1.2';
   const ROOT_ID = 'szg-hub-root';
   const SETTINGS_KEY = 'szg_hub_settings_v1';
   const SESSION_KEY = 'szg_hub_session_v1';
@@ -593,6 +593,10 @@
     logs: [],
     lastToggleAt: 0,
     loggedMarketSamples: {},
+    probe: {
+      apiLog: [],          // 被動側錄隊伍／地圖／Boss／戰鬥與非 sync API（含遮蔽請求與回應結構）
+      probing: false
+    },
     updater: {
       checking: false,
       updating: false,
@@ -704,7 +708,108 @@
     return typeof data;
   }
 
-  function recordJson(method, urlString, data) {
+  function maskSensitiveValue(key, val) {
+    if (/uid|account|characterId|token|session|password|secret|authorization|cookie|email/i.test(key)) {
+      return '…';
+    }
+    if (typeof val === 'string') {
+      if (/invite|joinCode|partyCode|roomCode|shareCode|code$/i.test(key) && val.length >= 4) {
+        return `[遮蔽:${val.length}碼]`;
+      }
+      if (val.length > 60) return `${val.slice(0, 32)}…(略)`;
+    }
+    return val;
+  }
+
+  function safeMaskJson(value, maxLen = 420) {
+    try {
+      const text = JSON.stringify(value, (k, v) => {
+        if (k) return maskSensitiveValue(k, v);
+        return v;
+      });
+      if (!text) return '';
+      return text.length > maxLen ? `${text.slice(0, maxLen)}…` : text;
+    } catch (_) {
+      return '(無法序列化)';
+    }
+  }
+
+  function parseReqPayloadMeta(reqBodyText) {
+    if (!reqBodyText || typeof reqBodyText !== 'string' || reqBodyText.length > 200000) return null;
+    const t = reqBodyText.trimStart();
+    if (t[0] !== '{' && t[0] !== '[') return null;
+    try {
+      const obj = JSON.parse(t);
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { reqType: '', reqKeys: [], reqMasked: '' };
+      return {
+        reqType: typeof obj.type === 'string' ? obj.type : (typeof obj.action === 'string' ? obj.action : ''),
+        reqKeys: Object.keys(obj),
+        reqMasked: safeMaskJson(obj, 360),
+        rawObj: obj
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function recordProbeApi(method, pathname, reqMeta, data, shape) {
+    try {
+      if (!pathname.startsWith('/api/') && !/party|team|map|boss|combat|battle|patrol|hunt|travel|move|field|zone|social|dungeon/i.test(pathname)) {
+        return;
+      }
+      const reqType = reqMeta?.reqType || '';
+      const isSync = reqType === 'sync';
+      const syncHasInterestingReq = isSync && reqMeta?.rawObj && (
+        reqMeta.rawObj.includeBossRespawns || reqMeta.rawObj.includeSocial ||
+        Object.keys(reqMeta.rawObj).some(k => /party|team|map|boss|travel|patrol|hunt|combat|battle|zone|field/i.test(k) && reqMeta.rawObj[k])
+      );
+      const resInterestKeys = [];
+      if (data && typeof data === 'object' && !Array.isArray(data)) {
+        Object.keys(data).forEach(k => {
+          if (/boss|respawn|party|team|map|travel|move|combat|battle|patrol|hunt|field|zone|social|dungeon|invite|monster|enemy|enemies|hp|mp/i.test(k) && data[k] != null) {
+            resInterestKeys.push(k);
+          }
+        });
+        if (data.character && typeof data.character === 'object') {
+          Object.keys(data.character).forEach(k => {
+            if (/boss|respawn|party|team|map|location|zone|field|combat|battle|patrol|hunt|invite|pot|auto|area/i.test(k) && data.character[k] != null) {
+              resInterestKeys.push(`char.${k}`);
+            }
+          });
+        }
+      }
+      const isInteresting = !isSync || syncHasInterestingReq || resInterestKeys.some(k => !/^char\.(map|hp|mp)$/i.test(k) && /boss|respawn|party|team|social|combat|battle|patrol|hunt|invite|travel|dungeon/i.test(k));
+      if (!isInteresting) return;
+
+      const reqKeyStr = reqMeta?.reqKeys?.length ? reqMeta.reqKeys.slice(0, 12).join(',') : '';
+      const sig = `${method}|${pathname}|${reqType}|${reqKeyStr}|${resInterestKeys.slice(0, 10).join(',')}`;
+      const list = state.probe?.apiLog;
+      if (!Array.isArray(list)) return;
+      const hit = list.find(item => item.sig === sig);
+      if (hit) {
+        hit.count++;
+        hit.lastAt = Date.now();
+        hit.resMasked = safeMaskJson(data, 280);
+        return;
+      }
+      if (list.length >= 40) list.shift();
+      list.push({
+        sig,
+        method,
+        pathname,
+        reqType,
+        reqKeys: reqMeta?.reqKeys || [],
+        reqMasked: reqMeta?.reqMasked || '',
+        shape,
+        interestKeys: resInterestKeys.slice(0, 16),
+        resMasked: safeMaskJson(data, 280),
+        count: 1,
+        lastAt: Date.now()
+      });
+    } catch (_) { /* ignore */ }
+  }
+
+  function recordJson(method, urlString, data, reqBodyText = '') {
     try {
       const url = new URL(urlString, window.location.href);
       if (url.origin !== window.location.origin) return;
@@ -722,6 +827,9 @@
           }
         } catch (_) { /* ignore */ }
       }
+      const reqMeta = reqBodyText ? parseReqPayloadMeta(reqBodyText) : null;
+      recordProbeApi(method, url.pathname, reqMeta, data, shape);
+
       const signature = `${method} ${url.pathname} ${shape}`;
       const existing = jsonRecords.find(r => r.signature === signature);
       if (existing) {
@@ -745,12 +853,12 @@
     } catch (_) { /* ignore */ }
   }
 
-  function tryRecordJsonText(method, urlString, text) {
+  function tryRecordJsonText(method, urlString, text, reqBodyText = '') {
     if (!text || text.length > 3000000) return;
     const trimmed = text.trimStart();
     if (trimmed[0] !== '{' && trimmed[0] !== '[') return;
     try {
-      recordJson(method, urlString, JSON.parse(trimmed));
+      recordJson(method, urlString, JSON.parse(trimmed), reqBodyText);
     } catch (_) { /* ignore */ }
   }
 
@@ -766,10 +874,14 @@
         const hookedFetch = function (input, init) {
           const urlStr = typeof input === 'string' ? input : (input && input.url) || String(input);
           const method = (init && init.method) || (input && input.method) || 'GET';
+          let reqBodyText = '';
+          try {
+            if (init && typeof init.body === 'string') reqBodyText = init.body;
+          } catch (_) { /* ignore */ }
           return origFetch.apply(this, arguments).then(res => {
             try {
               res.clone().text().then(
-                txt => tryRecordJsonText(String(method).toUpperCase(), urlStr, txt),
+                txt => tryRecordJsonText(String(method).toUpperCase(), urlStr, txt, reqBodyText),
                 () => {}
               );
             } catch (_) { /* ignore */ }
@@ -791,13 +903,18 @@
           this.__szgHubUrl = url;
           return origOpen.apply(this, arguments);
         };
-        XHR.prototype.send = function () {
+        XHR.prototype.send = function (body) {
+          try {
+            this.__szgHubReqBody = typeof body === 'string' ? body : '';
+          } catch (_) {
+            this.__szgHubReqBody = '';
+          }
           this.addEventListener('load', () => {
             try {
               if (this.responseType === '' || this.responseType === 'text') {
-                tryRecordJsonText(this.__szgHubMethod || 'GET', this.__szgHubUrl, this.responseText);
+                tryRecordJsonText(this.__szgHubMethod || 'GET', this.__szgHubUrl, this.responseText, this.__szgHubReqBody || '');
               } else if (this.responseType === 'json' && this.response) {
-                recordJson(this.__szgHubMethod || 'GET', this.__szgHubUrl, this.response);
+                recordJson(this.__szgHubMethod || 'GET', this.__szgHubUrl, this.response, this.__szgHubReqBody || '');
               }
             } catch (_) { /* ignore */ }
           });
@@ -7027,6 +7144,206 @@
     toggleDrawer('logs');
   }
 
+
+  /* ==========================================================================
+   * 9.75 隊伍／地圖／Boss 唯讀探測工具（供「巡邏並打 Boss」功能開發前收集結構）
+   * ========================================================================== */
+  function maskInviteCodesInText(txt) {
+    return String(txt || '').replace(/\b(?=[A-Za-z0-9]{12}\b)(?=.*[A-Za-z0-9])[A-Za-z0-9]{12}\b/g, m => {
+      const hasUpper = /[A-Z]/.test(m);
+      const hasLower = /[a-z]/.test(m);
+      const hasDigit = /\d/.test(m);
+      const fmt = `${hasUpper ? '大' : ''}${hasLower ? '小' : ''}${hasDigit ? '數' : ''}` || '未知';
+      return `[12碼已遮蔽:${fmt}]`;
+    });
+  }
+
+  function summarizeMaskedKeyMap(obj, keyRe) {
+    const out = [];
+    if (!obj || typeof obj !== 'object') return out;
+    Object.keys(obj).forEach(k => {
+      if (!keyRe.test(k)) return;
+      const v = obj[k];
+      if (v == null) { out.push(`${k}=null`); return; }
+      if (Array.isArray(v)) {
+        const sample = v.length ? safeMaskJson(v[0], 300) : '';
+        out.push(`${k}=array[${v.length}]${sample ? ` sample0=${sample}` : ''}`);
+      } else if (typeof v === 'object') {
+        const subKeys = Object.keys(v);
+        const sample = safeMaskJson(v, 360);
+        out.push(`${k}={${subKeys.slice(0, 12).join(',')}${subKeys.length > 12 ? `,+${subKeys.length - 12}` : ''}} sample=${sample}`);
+      } else {
+        out.push(`${k}=${safeMaskJson(maskSensitiveValue(k, v), 100)}`);
+      }
+    });
+    return out;
+  }
+
+  function diagnoseMapPartyDom() {
+    const topNavNames = new Set([
+      'Line社群', '休閒娛樂', '♪ 關', '♪ 開', '☀', '主控台', '人物、外觀', '職業技能',
+      '背包', '商店、轉蛋', '倉庫、公倉', '地圖', '購物商場', '任務、副本', '隊伍', '自由市場', '換角色'
+    ]);
+    const headings = Array.from(document.querySelectorAll('h1,h2,h3,h4,[role="heading"]'))
+      .filter(el => !inPanel(el) && isVisible(el))
+      .map(el => maskInviteCodesInText(norm(el.textContent)))
+      .filter(Boolean)
+      .slice(0, 20);
+
+    const dialogs = Array.from(document.querySelectorAll('[role="dialog"], dialog'))
+      .filter(el => !inPanel(el) && isVisible(el))
+      .map(el => {
+        const txt = maskInviteCodesInText(spacedText(el)).slice(0, 220);
+        return `{id=${el.id || '-'} txt=${txt}}`;
+      });
+
+    const tabs = Array.from(document.querySelectorAll('[role="tab"]'))
+      .filter(el => !inPanel(el) && isVisible(el))
+      .map(el => `${norm(el.textContent)}(sel=${el.getAttribute('aria-selected') || '-'})`)
+      .filter(Boolean)
+      .slice(0, 24);
+
+    const btns = Array.from(document.querySelectorAll('button, [role="button"]'))
+      .filter(el => !inPanel(el) && isVisible(el))
+      .map(el => {
+        const t = maskInviteCodesInText(norm(el.textContent || el.getAttribute('aria-label') || ''));
+        if (!t) return null;
+        if (topNavNames.has(t)) return null;
+        const r = el.getBoundingClientRect();
+        const flags = [];
+        if (el.id) flags.push(`#${el.id}`);
+        if (el.disabled || el.getAttribute('aria-disabled') === 'true') flags.push('dis');
+        const ap = el.getAttribute('aria-pressed');
+        const as = el.getAttribute('aria-selected');
+        if (ap === 'true' || as === 'true') flags.push('ON');
+        const dataAttrs = Array.from(el.attributes || [])
+          .filter(a => a.name.startsWith('data-') && a.value.length <= 24)
+          .map(a => `${a.name}=${maskSensitiveValue(a.name, a.value)}`);
+        if (dataAttrs.length) flags.push(dataAttrs.slice(0, 3).join(','));
+        return `${t.slice(0, 28)}${flags.length ? `[${flags.join('|')}]` : ''}(y:${Math.round(r.top)})`;
+      })
+      .filter(Boolean);
+
+    const inputs = Array.from(document.querySelectorAll('input, textarea, select'))
+      .filter(el => !inPanel(el) && isVisible(el))
+      .map(el => {
+        const tag = el.tagName.toLowerCase();
+        const ph = el.getAttribute('placeholder') || '';
+        const al = el.getAttribute('aria-label') || '';
+        const ml = el.getAttribute('maxlength') || '';
+        const rawVal = typeof el.value === 'string' ? el.value : '';
+        const lblBox = el.closest('label') || el.parentElement;
+        const lbl = lblBox ? maskInviteCodesInText(norm(lblBox.textContent || '')).slice(0, 24) : '';
+        if (tag === 'select') {
+          const opts = Array.from(el.options || []).slice(0, 8).map(o => norm(o.textContent)).join('/');
+          return `select#${el.id || '-'} opts=[${opts}] lbl="${lbl}"`;
+        }
+        const valInfo = rawVal
+          ? `valLen=${rawVal.length}${/^[A-Za-z0-9]{12}$/.test(rawVal.trim()) ? '(12碼英數)' : ''}`
+          : 'empty';
+        return `${tag}(${el.type || 'text'})#${el.id || '-'} ph="${ph}" al="${al}"${ml ? ` max=${ml}` : ''} ${valInfo} lbl="${lbl}"`;
+      });
+
+    // 擷取含 隊伍/邀請碼/地圖/Boss/首領/重生/巡邏/前往/戰鬥 關鍵字的可見短區塊（自動遮蔽 12 碼）
+    const kwRe = /隊伍|組隊|退出|離開|邀請碼|代碼|加入|隊長|隊員|地圖|區域|前往|移動|巡邏|探索|自動|Boss|BOSS|首領|頭目|重生|倒數|剩餘|挑戰|進入|攻擊|戰鬥|結束|復活|死亡|補藥|HP|MP/;
+    const snippets = [];
+    const seenSnip = new Set();
+    Array.from(document.querySelectorAll('p, li, span, div, label, td, summary'))
+      .filter(el => !inPanel(el) && isVisible(el))
+      .forEach(el => {
+        if (snippets.length >= 25) return;
+        if (el.children && el.children.length > 5) return;
+        const txt = maskInviteCodesInText(spacedText(el));
+        if (!txt || txt.length < 2 || txt.length > 120) return;
+        if (!kwRe.test(txt)) return;
+        if (topNavNames.has(txt)) return;
+        if (seenSnip.has(txt)) return;
+        seenSnip.add(txt);
+        snippets.push(txt);
+      });
+
+    addLog(`=== 隊伍／地圖／Boss 畫面探測 v${VERSION} ===`);
+    addLog(`標題：[${headings.join('、') || '無'}]`);
+    if (tabs.length) addLog(`分頁籤(${tabs.length})：[${tabs.join('、')}]`);
+    if (dialogs.length) addLog(`彈窗(${dialogs.length})：${dialogs.join(' | ')}`);
+    addLog(`按鈕(${btns.length}，前60)：[${btns.slice(0, 60).join('、') || '無'}]`);
+    addLog(`輸入／選單(${inputs.length})：[${inputs.join('；') || '無'}]`);
+    if (snippets.length) {
+      addLog(`關鍵文字片段(${snippets.length})：\n  • ${snippets.join('\n  • ')}`);
+    } else {
+      addLog('未找到含隊伍／地圖／Boss 關鍵字的可見文字片段。');
+    }
+
+    const apiLog = state.probe?.apiLog || [];
+    if (apiLog.length) {
+      addLog(`已側錄相關 API（共 ${apiLog.length} 筆，已自動遮蔽敏感值與邀請碼）：`);
+      apiLog.forEach(r => {
+        addLog(`  ★ ${r.method} ${r.pathname}${r.reqType ? ` type=${r.reqType}` : ''} ×${r.count}`);
+        if (r.reqMasked) addLog(`    Req: ${r.reqMasked}`);
+        if (r.interestKeys?.length) addLog(`    關鍵欄位: ${r.interestKeys.join(', ')}`);
+        addLog(`    Res結構: ${r.shape}`);
+      });
+    } else {
+      addLog('目前尚無側錄到的隊伍／地圖／Boss API（請先在遊戲裡實際點開「隊伍」「地圖」「進入／打怪」一次，再回來按「探測隊伍／地圖」）。');
+    }
+    if (state.drawer !== 'logs') toggleDrawer('logs');
+  }
+
+  async function probeBossRespawnsApi() {
+    if (state.probe.probing) return;
+    state.probe.probing = true;
+    addLog(`=== 試查唯讀 API：includeBossRespawns / includeSocial v${VERSION} ===`);
+    try {
+      const charId = state.characterId || await resolveAccountCharacterId().catch(() => null);
+      if (charId) state.characterId = charId;
+      const basePayload = {
+        type: 'sync', fullSync: 1, acceptViewDelta: 1,
+        viewAlbum: 1, viewTrade: 1, viewGacha: 1, viewLeanEnemies: 1,
+        includeSocial: false, includeBossRespawns: true, includeLeisure: false
+      };
+      if (charId) basePayload.characterId = Number(charId) || charId;
+
+      const data1 = await postGame(basePayload);
+      const topKeys = Object.keys(data1 || {});
+      addLog(`[1/2 includeBossRespawns=true] 回應頂層欄位(${topKeys.length})：[${topKeys.join(', ')}]`);
+
+      const keyRe = /boss|respawn|party|team|map|area|zone|field|loc|world|dungeon|combat|battle|patrol|hunt|invite|social|enemy|enemies|monster/i;
+      const topHits = summarizeMaskedKeyMap(data1, keyRe);
+      if (topHits.length) {
+        addLog(`頂層相關資料：\n  • ${topHits.join('\n  • ')}`);
+      } else {
+        addLog('頂層未發現含 boss / respawn / map / party 關鍵字的欄位。');
+      }
+
+      if (data1?.character && typeof data1.character === 'object') {
+        const charHits = summarizeMaskedKeyMap(data1.character, keyRe);
+        addLog(`character 欄位相關資料(${charHits.length})：\n  • ${charHits.slice(0, 20).join('\n  • ') || '無'}`);
+      }
+
+      await sleep(900);
+      const socialPayload = { ...basePayload, includeSocial: true, includeBossRespawns: true };
+      try {
+        const data2 = await postGame(socialPayload);
+        const sTopKeys = Object.keys(data2 || {});
+        const extraKeys = sTopKeys.filter(k => !topKeys.includes(k));
+        addLog(`[2/2 includeSocial=true] 新增頂層欄位：[${extraKeys.join(', ') || '無'}]`);
+        const socHits = summarizeMaskedKeyMap(data2, /social|party|team|invite|guild|friend|boss|respawn/i);
+        if (socHits.length) {
+          addLog(`social / party 相關資料：\n  • ${socHits.slice(0, 16).join('\n  • ')}`);
+        }
+      } catch (err2) {
+        addLog(`[2/2 includeSocial=true] 失敗（不影響）：${err2?.message || err2}`);
+      }
+
+      addLog('試查完成（全程唯讀 sync，未變更任何遊戲狀態）。請點「複製」貼回即可。');
+    } catch (err) {
+      addLog(`試查失敗：${err?.message || err}`);
+    } finally {
+      state.probe.probing = false;
+      if (state.drawer !== 'logs') toggleDrawer('logs');
+    }
+  }
+
   /* ==========================================================================
    * 9.8 GitHub 自動檢查更新引擎（現況 Raw＋快取優先；CSP/錯誤切換 jsDelivr／GitHub Pages）
    * ========================================================================== */
@@ -7459,7 +7776,7 @@
     const t = new Date().toLocaleTimeString('zh-TW', { hour12: false });
     const line = `[${t}] ${msg}`;
     state.logs.push(line);
-    if (state.logs.length > 500) state.logs.shift();
+    if (state.logs.length > 800) state.logs.shift();
     if (dom.logPre) {
       dom.logPre.textContent = state.logs.join('\n');
       dom.logPre.scrollTop = dom.logPre.scrollHeight;
@@ -8361,6 +8678,11 @@
                 <button type="button" class="hub-btn-sm active" data-log-act="close">返回</button>
               </div>
             </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">
+              <button type="button" class="hub-btn-sm active" data-log-act="probe-mpb">探測隊伍／地圖</button>
+              <button type="button" class="hub-btn-sm" data-log-act="probe-boss-api">試查 Boss JSON</button>
+              <button type="button" class="hub-btn-sm" data-log-act="clear-net">清 API 紀錄</button>
+            </div>
             <pre class="hub-log-pre"></pre>
           </div>
         </div>
@@ -8430,6 +8752,12 @@
     rootEl.querySelector('[data-act="logs"]').addEventListener('click', () => toggleDrawer('logs'));
 
     rootEl.querySelector('[data-log-act="diag"]').addEventListener('click', diagnoseBackpack);
+    rootEl.querySelector('[data-log-act="probe-mpb"]').addEventListener('click', diagnoseMapPartyDom);
+    rootEl.querySelector('[data-log-act="probe-boss-api"]').addEventListener('click', probeBossRespawnsApi);
+    rootEl.querySelector('[data-log-act="clear-net"]').addEventListener('click', () => {
+      if (state.probe) state.probe.apiLog = [];
+      addLog('已清空隊伍／地圖／Boss API 側錄紀錄。');
+    });
     rootEl.querySelector('[data-log-act="copy"]').addEventListener('click', copyLogs);
     rootEl.querySelector('[data-log-act="clear"]').addEventListener('click', () => {
       state.logs = [];
@@ -9706,6 +10034,20 @@
 
       <div class="hub-card">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
+          <span class="hub-section-title">巡邏與打 Boss（前置探測）</span>
+          <span class="hub-tag near">唯讀收集</span>
+        </div>
+        <div style="font-size:10.5px;color:var(--muted);line-height:1.5;margin-bottom:6px">
+          先在遊戲內切到「隊伍」或「地圖」畫面後點探測，會自動遮蔽 12 碼邀請碼與敏感欄位；僅讀取結構，不執行退隊／移動／開打。
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="hub-btn-sm active" data-mpb-probe-dom>探測隊伍／地圖</button>
+          <button type="button" class="hub-btn-sm" data-mpb-probe-api>試查 Boss JSON</button>
+        </div>
+      </div>
+
+      <div class="hub-card">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
           <span class="hub-section-title" style="display:flex;align-items:center;gap:5px">
             ${state.updater.available ? '<span class="hub-upd-dot"></span>' : ''}版本與自動更新
           </span>
@@ -9809,6 +10151,8 @@
       syncOrdersFromDrawer();
     });
     el.querySelector('[data-ex-s-probe]')?.addEventListener('click', diagnoseExchangeDom);
+    el.querySelector('[data-mpb-probe-dom]')?.addEventListener('click', diagnoseMapPartyDom);
+    el.querySelector('[data-mpb-probe-api]')?.addEventListener('click', probeBossRespawnsApi);
     el.querySelector('[data-upd-toggle-auto]')?.addEventListener('click', () => {
       settings.updater.autoCheck = !settings.updater.autoCheck;
       saveSettings();
