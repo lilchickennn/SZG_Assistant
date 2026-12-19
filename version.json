@@ -1,6 +1,6 @@
 {
-  "version": "2.2.4",
-  "note": "單人打完王自動回原地圖並恢復掛機、組隊中強制一律先記碼退隊再打王、修復更新重整後第一時間未顯示小幫手問題",
+  "version": "2.2.5",
+  "note": "換角色刷新強制重核對角色 ID 與名稱、打王依角色記憶切換主攻技能（支援抓取圓圈與打完還原）",
   "url": "https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js",
   "cdnUrl": "https://cdn.jsdelivr.net/gh/lilchickennn/SZG_Assistant@main/szg-helper.user.js",
   "pagesUrl": "https://lilchickennn.github.io/SZG_Assistant/szg-helper.user.js"
