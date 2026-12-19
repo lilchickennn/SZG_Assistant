@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         上漲谷 小幫手
 // @namespace    local.szg08.market-hub
-// @version      2.2.7
-// @description  v2.2.7 打王技能還原修復與巡邏效能優化：改採 4 層原主攻辨識（支援圓圈高亮、主攻標籤、雙圓圈推算與新增「打完還原成」手動指定）並於巡邏出發前即先記錄原技能、手動停止時仍可穩定還原、刷新狀態自動補抓圓圈，並節流戰鬥中 /api/account 呼叫減少一半請求。
+// @version      2.2.8
+// @description  v2.2.8 比價精準度與速度升級＋更新啟動強化：修正裝備次低價口徑不一致問題（保證次低 ≥ 主報價並新增裝備急售提醒）、消耗品自動依市場對比跳過小量低價脫手單改跟大量價、新增「流暢」比價節奏與純品名快取、展開小幫手／切回分頁自動背景檢查更新、改用帶參數新導航重載修復 Safari 更新後第一次未帶起問題。
 // @match        https://play.szg08.com/game/*
 // @match        https://play.szg08.com/game*
 // @updateURL    https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js
@@ -19,7 +19,7 @@
   /* ==========================================================================
    * 0. 內建自動更新引導器（Self-Bootstrap：現況快取直載 ＋ jsDelivr／GitHub Pages 第二路徑）
    * ========================================================================== */
-  const FILE_VERSION = '2.2.7';
+  const FILE_VERSION = '2.2.8';
   const UPDATE_CACHE_KEY = 'szg_hub_cached_code_v1';
   const UPDATE_META_KEY = 'szg_hub_update_meta_v1';
   const DEFAULT_UPDATE_CONFIG = {
@@ -182,7 +182,7 @@
   /* ==========================================================================
    * 1. 常數與對照表（v1.1 對齊自由市場篩選選單與背包顯示名稱）
    * ========================================================================== */
-  const VERSION = '2.2.7';
+  const VERSION = '2.2.8';
   const ROOT_ID = 'szg-hub-root';
   const SETTINGS_KEY = 'szg_hub_settings_v1';
   const SESSION_KEY = 'szg_hub_session_v1';
@@ -397,13 +397,14 @@
   const defaultSettings = () => ({
     maxPages: 1,
     lowerSteps: 1,
-    querySpeed: 'normal',        // normal | fast | none
+    querySpeed: 'normal',        // normal | fast | smooth | none
     theme: 'slate',              // slate | ivory | amber | jade
     collapseStyle: 'orb',        // orb | pill
     hotMode: 'count',            // count | ratio
     hotApplyEquip: true,
     hotApplyConsume: true,
     autoUndercutOne: true,       // 上架時自動將市場最低價 -1 楓幣，搶先排在最前
+    skipSmallConsumableLots: true, // 消耗品依市場對比自動略過小量低價脫手單，改跟隨大量價
     scanType: 'both',            // both | equipment | consumable
     equipSubTab: 'weapon',       // weapon | armor
     kindAttrs: {},
@@ -506,13 +507,14 @@
       const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
       if (saved.maxPages >= 1 && saved.maxPages <= 5) base.maxPages = saved.maxPages;
       if (saved.lowerSteps >= 0 && saved.lowerSteps <= 5) base.lowerSteps = saved.lowerSteps;
-      if (['normal', 'fast', 'none'].includes(saved.querySpeed)) base.querySpeed = saved.querySpeed;
+      if (['normal', 'fast', 'smooth', 'none'].includes(saved.querySpeed)) base.querySpeed = saved.querySpeed;
       if (['slate', 'ivory', 'amber', 'jade'].includes(saved.theme)) base.theme = saved.theme;
       if (['orb', 'pill'].includes(saved.collapseStyle)) base.collapseStyle = saved.collapseStyle;
       if (['count', 'ratio'].includes(saved.hotMode)) base.hotMode = saved.hotMode;
       if (typeof saved.hotApplyEquip === 'boolean') base.hotApplyEquip = saved.hotApplyEquip;
       if (typeof saved.hotApplyConsume === 'boolean') base.hotApplyConsume = saved.hotApplyConsume;
       if (typeof saved.autoUndercutOne === 'boolean') base.autoUndercutOne = saved.autoUndercutOne;
+      if (typeof saved.skipSmallConsumableLots === 'boolean') base.skipSmallConsumableLots = saved.skipSmallConsumableLots;
       if (['both', 'equipment', 'consumable'].includes(saved.scanType)) base.scanType = saved.scanType;
       if (['weapon', 'armor'].includes(saved.equipSubTab)) base.equipSubTab = saved.equipSubTab;
       if (saved.kindAttrs && typeof saved.kindAttrs === 'object') base.kindAttrs = saved.kindAttrs;
@@ -1128,6 +1130,9 @@
 
   function paceDelay(min, max) {
     if (settings.querySpeed === 'none') return sleep(0);
+    if (settings.querySpeed === 'smooth') {
+      return sleep(Math.round(800 + Math.random() * 700));
+    }
     if (settings.querySpeed === 'fast') {
       return humanDelay(Math.round(min * 0.4), Math.round(max * 0.4));
     }
@@ -2597,11 +2602,34 @@
     }
   }
 
+  function extractNextTwoPrices(candidates, chosen) {
+    if (!chosen || !Array.isArray(candidates) || candidates.length < 2) {
+      return { secondPrice: null, thirdPrice: null };
+    }
+    let skippedSelf = false;
+    const higher = [];
+    for (const l of candidates) {
+      if (!skippedSelf && l === chosen) {
+        skippedSelf = true;
+        continue;
+      }
+      if (l.price != null && l.price >= chosen.price) {
+        higher.push(l.price);
+      }
+    }
+    higher.sort((a, b) => a - b);
+    return {
+      secondPrice: higher.length >= 1 ? higher[0] : null,
+      thirdPrice: higher.length >= 2 ? higher[1] : null
+    };
+  }
+
   function assignListings(groups, listings) {
     groups.forEach(group => {
       let exact = null;
       let near = null;
       let nearDiff = null;
+      const qualifiedPool = [];
       listings.forEach(listing => {
         if (norm(listing.name) !== norm(group.name)) return;
         // 嚴格比對剩餘可升級次數（武器/防具各自不同，須完全相等）
@@ -2616,6 +2644,7 @@
           if (market !== mine) allEqual = false;
           if (market < mine) allNotLower = false;
         });
+        if (allEqual || allNotLower) qualifiedPool.push(listing);
         if (allEqual) {
           if (!exact || listing.price < exact.price) exact = listing;
         } else if (allNotLower) {
@@ -2633,14 +2662,22 @@
         group.listing = exact;
         group.matchType = group.selected.length ? 'exact' : 'nameonly';
         group.diffs = group.selected.map(() => 0);
+        const nxt = extractNextTwoPrices(qualifiedPool, exact);
+        group.matchedSecondPrice = nxt.secondPrice;
+        group.matchedThirdPrice = nxt.thirdPrice;
       } else if (near) {
         group.listing = near;
         group.matchType = 'near';
         group.diffs = nearDiff;
+        const nxt = extractNextTwoPrices(qualifiedPool, near);
+        group.matchedSecondPrice = nxt.secondPrice;
+        group.matchedThirdPrice = nxt.thirdPrice;
       } else {
         group.listing = null;
         group.matchType = 'none';
         group.diffs = null;
+        group.matchedSecondPrice = null;
+        group.matchedThirdPrice = null;
       }
     });
   }
@@ -2650,6 +2687,7 @@
       if (group.matchType !== 'none' || !group.selected.length) return;
       let best = null;
       let bestDiffs = null;
+      const loweredPool = [];
       listings.forEach(listing => {
         if (norm(listing.name) !== norm(group.name)) return;
         if (group.scrolls != null && listing.scrolls !== group.scrolls) return;
@@ -2662,6 +2700,7 @@
           if (i === 0 ? market < mine - step : market < mine) ok = false;
         });
         if (!ok || diffs[0] >= 0) return;
+        loweredPool.push(listing);
         let better = !best;
         if (best) {
           for (let i = 0; i < diffs.length; i++) {
@@ -2676,8 +2715,50 @@
         group.matchType = 'lowered';
         group.diffs = bestDiffs;
         group.loweredBy = -bestDiffs[0];
+        const nxt = extractNextTwoPrices(loweredPool, best);
+        group.matchedSecondPrice = nxt.secondPrice;
+        group.matchedThirdPrice = nxt.thirdPrice;
       }
     });
+  }
+
+  function pickConsumableListingSmart(listings, cluster) {
+    const matched = listings.filter(l =>
+      norm(l.name) === norm(cluster.name) ||
+      (cluster.itemKey && l.itemKey && String(l.itemKey) === String(cluster.itemKey)) ||
+      (cluster.itemId != null && l.itemId != null && String(l.itemId) === String(cluster.itemId))
+    );
+    if (!matched.length) {
+      return { chosen: null, secondPrice: null, thirdPrice: null, skippedSmallLots: [] };
+    }
+    const sorted = matched.slice().sort((a, b) => a.price - b.price);
+    let chosenIdx = 0;
+    const skippedSmallLots = [];
+
+    if (settings.skipSmallConsumableLots && sorted.length >= 2) {
+      for (let i = 0; i < sorted.length; i++) {
+        const cur = sorted[i];
+        const curQty = Math.max(1, Number(cur.quantity) || 1);
+        const ahead = sorted.slice(i + 1, i + 5).filter(x => x.price > cur.price);
+        const refBulkQty = ahead.reduce((mx, x) => Math.max(mx, Math.max(1, Number(x.quantity) || 1)), 0);
+        const smallCap = Math.min(30, Math.max(2, Math.floor(refBulkQty * 0.05)));
+        if (refBulkQty >= 20 && curQty <= smallCap && refBulkQty >= curQty * 10) {
+          skippedSmallLots.push({ price: cur.price, qty: curQty });
+          continue;
+        }
+        chosenIdx = i;
+        break;
+      }
+    }
+
+    const chosen = sorted[chosenIdx] || sorted[0];
+    const rest = sorted.slice(chosenIdx + 1).filter(x => x.price >= chosen.price);
+    return {
+      chosen,
+      secondPrice: rest.length >= 1 ? rest[0].price : null,
+      thirdPrice: rest.length >= 2 ? rest[1].price : null,
+      skippedSmallLots
+    };
   }
 
   /* ==========================================================================
@@ -3140,7 +3221,10 @@
     addLog(`開始比價：${splitMsg}（上限 ${settings.maxPages} 頁、降階 ${settings.lowerSteps}）。`);
 
     try {
-      await paceDelay(1600, 3200);
+      const nameOnlyCache = {};
+      if (settings.querySpeed !== 'smooth' && settings.querySpeed !== 'none') {
+        await paceDelay(1600, 3200);
+      }
       for (let i = 0; i < clusters.length; i++) {
         if (state.stop) throw new Error('使用者停止');
         const cluster = clusters[i];
@@ -3153,16 +3237,13 @@
         let statsMeta = computeMarketStats(cluster, res.listings);
 
         if (cluster.category === 'consumable') {
-          let best = null;
-          res.listings.forEach(l => {
-            const match = norm(l.name) === norm(cluster.name) ||
-              (cluster.itemKey && l.itemKey && String(l.itemKey) === String(cluster.itemKey)) ||
-              (cluster.itemId != null && l.itemId != null && String(l.itemId) === String(cluster.itemId));
-            if (match && (!best || l.price < best.price)) best = l;
-          });
-          cluster.groups[0].listing = best;
-          cluster.groups[0].matchType = best ? 'exact' : 'none';
+          const picked = pickConsumableListingSmart(res.listings, cluster);
+          cluster.groups[0].listing = picked.chosen;
+          cluster.groups[0].matchType = picked.chosen ? 'exact' : 'none';
           cluster.groups[0].diffs = null;
+          cluster.groups[0].matchedSecondPrice = picked.secondPrice;
+          cluster.groups[0].matchedThirdPrice = picked.thirdPrice;
+          cluster.groups[0].skippedSmallLots = picked.skippedSmallLots;
         } else {
           assignListings(cluster.groups, res.listings);
           let lowerStep = 0;
@@ -3170,23 +3251,34 @@
             const unmatched = cluster.groups.filter(g => g.matchType === 'none' && g.selected.length);
             if (!unmatched.length) break;
             if (lowerStep >= settings.lowerSteps) {
-              addLog(`「${clusterLabel}」降階 ${settings.lowerSteps} 後無果，改用品名查詢。`);
-              await paceDelay(4500, 9000);
-              if (state.stop) throw new Error('使用者停止');
-              const nameRes = await queryCluster({
-                key: cluster.key, name: cluster.name, displayLabel: clusterLabel, category: cluster.category,
-                part: cluster.part, scrolls: null, selected: [], conditions: [], groups: cluster.groups
-              });
+              const cacheKey = `${cluster.category}||${norm(cluster.name)}`;
+              let nameRes = nameOnlyCache[cacheKey];
+              if (!nameRes) {
+                addLog(`「${clusterLabel}」降階 ${settings.lowerSteps} 後無果，改用品名查詢。`);
+                await paceDelay(4500, 9000);
+                if (state.stop) throw new Error('使用者停止');
+                nameRes = await queryCluster({
+                  key: cluster.key, name: cluster.name, displayLabel: clusterLabel, category: cluster.category,
+                  part: cluster.part, scrolls: null, selected: [], conditions: [], groups: cluster.groups
+                });
+                nameOnlyCache[cacheKey] = nameRes;
+              } else {
+                addLog(`「${clusterLabel}」降階無果，沿用已快取的同品名市場清單。`);
+              }
               if (statsMeta.marketCount === 0 && nameRes.listings.length) {
                 statsMeta = computeMarketStats(cluster, nameRes.listings);
               }
               cluster.groups.forEach(g => {
                 if (g.matchType !== 'none') return;
+                const sameSlotPool = [];
+                const anyPool = [];
                 let bestSameSlot = null;
                 let bestAny = null;
                 nameRes.listings.forEach(l => {
                   if (norm(l.name) !== norm(g.name)) return;
+                  anyPool.push(l);
                   if (g.scrolls != null && l.scrolls === g.scrolls) {
+                    sameSlotPool.push(l);
                     if (!bestSameSlot || l.price < bestSameSlot.price) bestSameSlot = l;
                   }
                   if (!bestAny || l.price < bestAny.price) bestAny = l;
@@ -3196,6 +3288,10 @@
                   g.listing = chosen;
                   g.matchType = 'nameonly';
                   g.diffs = g.selected.map(n => (chosen.stats[n] ?? 0) - (g.stats[n] ?? 0));
+                  const poolUsed = bestSameSlot ? sameSlotPool : anyPool;
+                  const nxt = extractNextTwoPrices(poolUsed, chosen);
+                  g.matchedSecondPrice = nxt.secondPrice;
+                  g.matchedThirdPrice = nxt.thirdPrice;
                 }
               });
               break;
@@ -3219,6 +3315,8 @@
         }
 
         cluster.groups.forEach(g => {
+          const safeSecond = g.matchedSecondPrice != null ? g.matchedSecondPrice : null;
+          const safeThird = g.matchedThirdPrice != null ? g.matchedThirdPrice : null;
           state.results.push({
             name: g.name, icon: g.icon || null, category: g.category, part: g.part,
             sellPrice: g.sellPrice, count: g.count, uids: g.uids || [],
@@ -3227,9 +3325,11 @@
             floatTotal: g.floatTotal, floatDiffs: g.floatDiffs,
             listing: g.listing, matchType: g.matchType, diffs: g.diffs,
             loweredBy: g.loweredBy || null,
+            skippedSmallLots: g.skippedSmallLots || [],
             marketCount: statsMeta.marketCount,
             marketMedian: statsMeta.marketMedian,
-            marketSecondPrice: statsMeta.marketSecondPrice,
+            marketSecondPrice: safeSecond,
+            marketThirdPrice: safeThird,
             marketSellers: statsMeta.marketSellers,
             marketTopShare: statsMeta.marketTopShare,
             pagesScanned: res.pagesScanned,
@@ -3242,9 +3342,12 @@
           const mktMeta = g.listing
             ? [mktStatLog, g.listing.scrolls != null ? `剩${g.listing.scrolls}格` : ''].filter(Boolean).join('・')
             : '';
+          const skipLog = g.skippedSmallLots?.length
+            ? `（略過 ${g.skippedSmallLots.length} 筆小量低價 ${g.skippedSmallLots.slice(0, 2).map(s => `${formatCompactPrice(s.price)}×${s.qty}`).join('、')}）`
+            : '';
           addLog(
             `「${g.name}」×${g.count}${myMeta ? `（${myMeta}）` : ''}：` +
-            (g.listing ? `${formatNumber(g.listing.price)}（市場 ${mktMeta || '同名'}）` : '查無市場價')
+            (g.listing ? `${formatNumber(g.listing.price)}${skipLog}（市場 ${mktMeta || '同名'}）` : '查無市場價')
           );
         });
 
@@ -3253,7 +3356,7 @@
         renderResults();
 
         if (i + 1 < clusters.length) {
-          if ((i + 1) % 5 === 0) {
+          if (settings.querySpeed !== 'smooth' && settings.querySpeed !== 'none' && (i + 1) % 5 === 0) {
             setStatus('擬人節奏：短暫休息後繼續…', i + 1, clusters.length);
             await paceDelay(10000, 20000);
           } else {
@@ -9874,6 +9977,25 @@
     }
   }
 
+  function maybeBackgroundCheckUpdate(trigger = 'expand') {
+    if (!settings.updater.autoCheck) return;
+    if (state.updater.checking || state.updater.updating) return;
+    const minGapMs = 60 * 1000;
+    if (Date.now() - (state.updater.lastCheckedAt || 0) < minGapMs) return;
+    checkForUpdates({ silent: true });
+  }
+
+  function reloadPageAfterUpdate(targetVer = '') {
+    try { sessionStorage.setItem('szg_hub_reload_once_v2', targetVer || '1'); } catch (_) { /* ignore */ }
+    try {
+      const u = new URL(window.location.href);
+      u.searchParams.set('_szg_u', String(Date.now()));
+      window.location.assign(u.toString());
+      return;
+    } catch (_) { /* ignore */ }
+    window.location.reload();
+  }
+
   async function performUpdateNow(opts = {}) {
     const up = state.updater;
     if (up.updating) return;
@@ -9946,7 +10068,7 @@
             addLog(`已切換為第二路徑 <script> 模式（${fallbackSrcUrls[0]}），即將重新整理…`);
             setStatus(`切換第二路徑載入 v${targetVer}，重新整理中…`);
             await sleep(450);
-            window.location.reload();
+            reloadPageAfterUpdate(targetVer);
             return;
           }
         }
@@ -9992,7 +10114,7 @@
         addLog(`偵測到網站 CSP 限制本機快取，已自動切換為第二路徑（jsDelivr／GitHub Pages）載入 v${downloadedVer}。`);
         setStatus(`改走第二路徑載入 v${downloadedVer}，即將重新整理…`);
         await sleep(600);
-        window.location.reload();
+        reloadPageAfterUpdate(downloadedVer);
         return;
       }
 
@@ -10010,11 +10132,10 @@
         meta.justUpdatedTo = downloadedVer;
         meta.justUpdatedAt = Date.now();
         bootWriteMeta(meta);
-        try { sessionStorage.setItem('szg_hub_reload_once_v2', downloadedVer); } catch (_) { /* ignore */ }
-        addLog(`已從 ${usedLabel} 下載並驗證 v${downloadedVer}（快取讀回確認完成），即將重新整理…`);
-        setStatus(`已更新至 v${downloadedVer}，重新整理中…`);
+        addLog(`已從 ${usedLabel} 下載並驗證 v${downloadedVer}（快取讀回確認完成），即將導航重載…`);
+        setStatus(`已更新至 v${downloadedVer}，重新載入中…`);
         await sleep(350);
-        window.location.reload();
+        reloadPageAfterUpdate(downloadedVer);
         return;
       } catch (storageErr) {
         if (!fallbackSrcUrls.length) {
@@ -10026,7 +10147,7 @@
         addLog(`localStorage 空間不足，已自動切換為第二路徑（jsDelivr／GitHub Pages）載入 v${downloadedVer}。`);
         setStatus(`空間不足，改走第二路徑載入 v${downloadedVer}…`);
         await sleep(600);
-        window.location.reload();
+        reloadPageAfterUpdate(downloadedVer);
       }
     } catch (err) {
       up.error = err?.message || String(err);
@@ -10051,7 +10172,7 @@
     meta.failedVersion = '';
     meta.lastError = '';
     bootWriteMeta(meta);
-    window.location.reload();
+    reloadPageAfterUpdate('');
   }
 
   function renderUpdateBanner() {
@@ -11085,6 +11206,7 @@
       settings.minimized = false;
       saveSettings();
       rootEl.classList.remove('is-min');
+      maybeBackgroundCheckUpdate('pill-expand');
       if (settings.activeModule === 'exchange') maybeAutoEnterExchange('expand');
     });
 
@@ -11171,6 +11293,7 @@
         settings.minimized = false;
         saveSettings();
         rootEl.classList.remove('is-min');
+        maybeBackgroundCheckUpdate('orb-expand');
         if (settings.activeModule === 'exchange') maybeAutoEnterExchange('expand');
       }
     });
@@ -11465,7 +11588,7 @@
         <div class="hub-section-title" style="margin-bottom:6px">快速偏好</div>
         <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
           <span style="color:var(--muted)">查詢節奏</span>
-          <strong>${settings.querySpeed === 'normal' ? '擬人正常' : settings.querySpeed === 'fast' ? '快速（40%）' : '無等待'}</strong>
+          <strong>${settings.querySpeed === 'normal' ? '擬人正常' : settings.querySpeed === 'fast' ? '快速（40%）' : settings.querySpeed === 'smooth' ? '流暢（0.8～1.5秒）' : '無等待'}</strong>
         </div>
         <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
           <span style="color:var(--muted)">翻頁上限／降階次數</span>
@@ -12011,7 +12134,7 @@
     if (state.compareProgress) {
       const cp = state.compareProgress;
       const pct = cp.total > 0 ? Math.round((cp.done / cp.total) * 100) : 0;
-      const perSec = settings.querySpeed === 'none' ? 1 : settings.querySpeed === 'fast' ? 4 : 10;
+      const perSec = settings.querySpeed === 'none' ? 1 : settings.querySpeed === 'smooth' ? 1.6 : settings.querySpeed === 'fast' ? 4 : 10;
       const rem = Math.max(0, (cp.total - cp.done) * perSec);
       const remTxt = rem >= 60 ? `${Math.floor(rem / 60)} 分 ${rem % 60} 秒` : `${rem} 秒`;
       const pCard = document.createElement('div');
@@ -12169,9 +12292,17 @@
     const detail = document.createElement('div');
     detail.style.cssText = 'font-size:11.5px;color:var(--muted);line-height:1.55';
     if (row.category === 'consumable') {
-      detail.textContent = row.listing
-        ? `估值合計 ${formatNumber(row.listing.price * row.count)}${row.listing.seller ? `・賣家 ${row.listing.seller}` : ''}`
-        : `市場查無同名商品${row.truncated ? '（已達翻頁上限）' : ''}`;
+      if (row.listing) {
+        const qtyTxt = row.listing.quantity != null ? `（掛單 ×${formatNumber(row.listing.quantity)}）` : '';
+        const mainLine = `估值合計 ${formatNumber(row.listing.price * row.count)}${qtyTxt}${row.listing.seller ? `・賣家 ${row.listing.seller}` : ''}`;
+        const skipList = Array.isArray(row.skippedSmallLots) ? row.skippedSmallLots : [];
+        const skipHint = skipList.length
+          ? `<div style="color:var(--accent)">已略過 ${skipList.length} 筆小量低價（${skipList.slice(0, 2).map(s => `${formatCompactPrice(s.price)}×${s.qty}`).join('、')}${skipList.length > 2 ? '…' : ''}）→ 跟隨大量主流價</div>`
+          : '';
+        detail.innerHTML = `<div>${escapeHtml(mainLine)}</div>${skipHint}`;
+      } else {
+        detail.textContent = `市場查無同名商品${row.truncated ? '（已達翻頁上限）' : ''}`;
+      }
     } else {
       const mineStats = row.selected.length
         ? row.selected.map(n => `${n} ${row.stats[n] ?? 0}`).join('・') : '未選屬性';
@@ -12194,7 +12325,11 @@
 
     const leftMeta = [];
     if (row.sellPrice != null) leftMeta.push(`NPC 出售 ${formatNumber(row.sellPrice)}`);
-    if (hasNpc && row.marketSecondPrice != null) leftMeta.push(`次低 ${formatCompactPrice(row.marketSecondPrice)}`);
+    if (hasNpc && row.marketSecondPrice != null) {
+      const thirdPart = row.marketThirdPrice != null ? `／三低 ${formatCompactPrice(row.marketThirdPrice)}` : '';
+      const dumpWarn = (row.listing && row.listing.price < row.marketSecondPrice * 0.8) ? '（首低疑急售）' : '';
+      leftMeta.push(`次低 ${formatCompactPrice(row.marketSecondPrice)}${thirdPart}${dumpWarn}`);
+    }
     if (!hasNpc && row.listing) leftMeta.push(`稅後總值 ${formatCompactPrice(Math.floor(refPrice * 0.95) * row.count)}`);
 
     const pBar = document.createElement('div');
@@ -12363,8 +12498,9 @@
         <div class="hub-setting-row">
           <span>查詢節奏（防偵測）</span>
           <select class="hub-select" data-s="querySpeed">
-            <option value="normal" ${settings.querySpeed === 'normal' ? 'selected' : ''}>擬人正常（推薦）</option>
+            <option value="normal" ${settings.querySpeed === 'normal' ? 'selected' : ''}>擬人正常（保守）</option>
             <option value="fast" ${settings.querySpeed === 'fast' ? 'selected' : ''}>快速（40% 間隔）</option>
+            <option value="smooth" ${settings.querySpeed === 'smooth' ? 'selected' : ''}>流暢（0.8～1.5秒・推薦）</option>
             <option value="none" ${settings.querySpeed === 'none' ? 'selected' : ''}>無等待</option>
           </select>
         </div>
@@ -12383,6 +12519,10 @@
         <div class="hub-setting-row">
           <span>上架自動減 1 楓幣（優先排序）</span>
           <button type="button" class="hub-btn-sm ${settings.autoUndercutOne ? 'active' : ''}" data-undercut>${settings.autoUndercutOne ? '開啟（-1 搶先）' : '關閉（依時價）'}</button>
+        </div>
+        <div class="hub-setting-row">
+          <span>消耗品略過小量低價單</span>
+          <button type="button" class="hub-btn-sm ${settings.skipSmallConsumableLots ? 'active' : ''}" data-skip-small-lots>${settings.skipSmallConsumableLots ? '開啟（自動對比大量價）' : '關閉（取絕對最低）'}</button>
         </div>
         <div class="hub-setting-row">
           <span>熱門度判斷模式</span>
@@ -12507,6 +12647,12 @@
       renderSettingsDrawer();
       renderScanView();
       renderResults();
+    });
+    el.querySelector('[data-skip-small-lots]')?.addEventListener('click', () => {
+      settings.skipSmallConsumableLots = !settings.skipSmallConsumableLots;
+      saveSettings();
+      renderSettingsDrawer();
+      addLog(`消耗品自動略過小量低價單：${settings.skipSmallConsumableLots ? '已開啟（下次比價生效）' : '已關閉'}`);
     });
     el.querySelector('[data-hot="equip"]').addEventListener('click', () => {
       settings.hotApplyEquip = !settings.hotApplyEquip;
@@ -14069,6 +14215,13 @@
       window.__szgMarketHubMounted = !!document.getElementById(ROOT_ID);
       if (window.__szgMarketHubMounted) {
         try { sessionStorage.removeItem('szg_hub_reload_once_v2'); } catch (_) { /* ignore */ }
+        try {
+          const curUrl = new URL(window.location.href);
+          if (curUrl.searchParams.has('_szg_u')) {
+            curUrl.searchParams.delete('_szg_u');
+            window.history.replaceState(null, '', curUrl.pathname + curUrl.search + curUrl.hash);
+          }
+        } catch (_) { /* ignore */ }
       }
     } catch (err) {
       bootDone = false;
@@ -14107,6 +14260,14 @@
     try { syncUpdaterConfigToMeta(); } catch (_) { /* ignore */ }
     if (settings.updater.autoCheck) {
       setTimeout(() => checkForUpdates({ silent: true }), 2200);
+    }
+    if (!window.__szgVisUpdateBound) {
+      window.__szgVisUpdateBound = true;
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          maybeBackgroundCheckUpdate('visibility');
+        }
+      });
     }
     if (!state.updater.checkTimer) {
       state.updater.checkTimer = setInterval(() => {
