@@ -1,6 +1,6 @@
 {
-  "version": "2.2.2",
-  "note": "修復未組隊誤顯示 accountParty 12碼（改顯示未組隊）、打王時自動切「系統」精簡紀錄、修正 bossRespawns 冷卻判定",
+  "version": "2.2.3",
+  "note": "回隊支援自動判斷「最多隊友所在地圖」一鍵同圖、清除舊版殘留 accountParty 12碼（未組隊顯示未組隊）、收緊誤觸回圖與強化換圖日誌",
   "url": "https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js",
   "cdnUrl": "https://cdn.jsdelivr.net/gh/lilchickennn/SZG_Assistant@main/szg-helper.user.js",
   "pagesUrl": "https://lilchickennn.github.io/SZG_Assistant/szg-helper.user.js"
