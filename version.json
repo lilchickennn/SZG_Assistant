@@ -1,6 +1,6 @@
 {
-  "version": "2.1.2",
-  "note": "新增「隊伍／地圖／Boss」唯讀探測工具與 API 側錄（自動遮蔽 12 碼邀請碼），供巡邏打 Boss 功能前置收集",
+  "version": "2.2.0",
+  "note": "新增第三模組「巡邏打王」：自動記12碼隊伍碼並退隊→依個人冷卻巡邏打勾選Boss→自動回原隊、一鍵同圖與恢復掛機",
   "url": "https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js",
   "cdnUrl": "https://cdn.jsdelivr.net/gh/lilchickennn/SZG_Assistant@main/szg-helper.user.js",
   "pagesUrl": "https://lilchickennn.github.io/SZG_Assistant/szg-helper.user.js"
