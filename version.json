@@ -1,6 +1,6 @@
 {
-  "version": "2.2.1",
-  "note": "修復巡邏打王擊殺誤判提早退圖（改以伺服器 clears/冷卻＋進圖時間戳複核）、強化隊伍冷卻偵測與新增退隊策略選項",
+  "version": "2.2.2",
+  "note": "修復未組隊誤顯示 accountParty 12碼（改顯示未組隊）、打王時自動切「系統」精簡紀錄、修正 bossRespawns 冷卻判定",
   "url": "https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js",
   "cdnUrl": "https://cdn.jsdelivr.net/gh/lilchickennn/SZG_Assistant@main/szg-helper.user.js",
   "pagesUrl": "https://lilchickennn.github.io/SZG_Assistant/szg-helper.user.js"

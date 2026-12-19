@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         上漲谷 小幫手
 // @namespace    local.szg08.market-hub
-// @version      2.2.1
-// @description  v2.2.1 巡邏打王修正：修復擊殺紀錄跨頁誤判與提早退出首領地圖問題（改以伺服器 clears/completedAt/冷卻＋進圖後時間戳雙重驗證，並讀取 enemies 陣列與完整記錄退出原因）、改善隊伍冷卻顯示與 bossTimers／隊員冷卻偵測，新增「退隊策略」與 Boss JSON 詳情診斷。
+// @version      2.2.2
+// @description  v2.2.2 巡邏打王修正：修復未組隊誤顯示 accountParty 12碼問題（改顯示「未組隊」）、打王時自動切換「系統」精簡紀錄分頁避免被戰鬥洗版、修正 bossRespawns(available/spawned/deadline) 隊伍冷卻判斷邏輯與強化 Boss JSON 診斷。
 // @match        https://play.szg08.com/game/*
 // @match        https://play.szg08.com/game*
 // @updateURL    https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js
@@ -19,7 +19,7 @@
   /* ==========================================================================
    * 0. 內建自動更新引導器（Self-Bootstrap：現況快取直載 ＋ jsDelivr／GitHub Pages 第二路徑）
    * ========================================================================== */
-  const FILE_VERSION = '2.2.1';
+  const FILE_VERSION = '2.2.2';
   const UPDATE_CACHE_KEY = 'szg_hub_cached_code_v1';
   const UPDATE_META_KEY = 'szg_hub_update_meta_v1';
   const DEFAULT_UPDATE_CONFIG = {
@@ -177,7 +177,7 @@
   /* ==========================================================================
    * 1. 常數與對照表（v1.1 對齊自由市場篩選選單與背包顯示名稱）
    * ========================================================================== */
-  const VERSION = '2.2.1';
+  const VERSION = '2.2.2';
   const ROOT_ID = 'szg-hub-root';
   const SETTINGS_KEY = 'szg_hub_settings_v1';
   const SESSION_KEY = 'szg_hub_session_v1';
@@ -473,6 +473,7 @@
       rejoinAfterPatrol: true,   // 巡邏結束後自動用12碼邀請碼回原隊
       returnOriginMap: true,     // 回原隊後自動一鍵同圖回到出發地圖
       resumeAfk: true,           // 回圖後自動按下「開始掛機」
+      autoSystemLog: true,       // 打王時自動切換到「系統」紀錄分頁，避免擊殺訊息被洗版
       skipOnCooldown: true,      // 遇到冷卻中或無法進入時自動略過
       fightTimeoutSec: 180,      // 單隻 Boss 最長戰鬥逾時秒數
       patrolMode: 'once',        // once | loop
@@ -583,7 +584,7 @@
           base.boss.selectedMobs = sb.selectedMobs.filter(x => typeof x === 'string' && x.trim()).slice(0, 60);
         }
         if (['all', 'ready', 'selected'].includes(sb.filterMode)) base.boss.filterMode = sb.filterMode;
-        ['leavePartyBefore', 'allowLeaderLeave', 'rejoinAfterPatrol', 'returnOriginMap', 'resumeAfk', 'skipOnCooldown', 'settingsOpen'].forEach(k => {
+        ['leavePartyBefore', 'allowLeaderLeave', 'rejoinAfterPatrol', 'returnOriginMap', 'resumeAfk', 'autoSystemLog', 'skipOnCooldown', 'settingsOpen'].forEach(k => {
           if (typeof sb[k] === 'boolean') base.boss[k] = sb[k];
         });
         if (['always', 'smart', 'never'].includes(sb.leaveMode)) {
@@ -7411,9 +7412,17 @@
       const futureTimers = Object.keys(bTimers)
         .filter(k => Number(bTimers[k]) > sTime)
         .map(k => `${k}:${Math.ceil((Number(bTimers[k]) - sTime) / 60000)}m${Number(myCds[k]) > sTime ? '(含個人)' : '(疑隊伍)'}`);
+      const pCodeRaw = data1?.party?.code ? String(data1.party.code).trim().toUpperCase() : '';
+      const aCodeRaw = data1?.accountParty?.code ? String(data1.accountParty.code).trim().toUpperCase() : '';
+      addLog(`[組隊欄位核對] party=${pCodeRaw ? `有(${maskPartyCode(pCodeRaw)})` : '無(未組隊)'}｜accountParty=${aCodeRaw ? `有(${maskPartyCode(aCodeRaw)})` : '無'}｜是否相同=${pCodeRaw && aCodeRaw ? (pCodeRaw === aCodeRaw ? '是' : '否') : '—'}`);
       const notAvail = respawns.filter(r => r && r.available !== true).map(r => `${r.name}(av=${r.available},sp=${r.spawned})`);
       const spawnedNow = respawns.filter(r => r && r.spawned === true).map(r => `${r.name}(av=${r.available})`);
+      const futureDeadlines = respawns
+        .filter(r => r && Number(r.deadline || 0) > sTime)
+        .slice(0, 10)
+        .map(r => `${r.name}:${Math.ceil((Number(r.deadline) - sTime) / 60000)}m(sp=${r.spawned},av=${r.available})`);
       addLog(`[Boss狀態] serverTime=${new Date(sTime).toLocaleTimeString('zh-TW', { hour12: false })}｜清單=${respawns.length}｜available!=true:${notAvail.length ? notAvail.join('、') : '無'}｜spawned=true:${spawnedNow.length ? spawnedNow.join('、') : '無'}`);
+      addLog(`[bossRespawns未來deadline] ${futureDeadlines.length ? futureDeadlines.join('、') : '無'}`);
       addLog(`[bossTimers未來] ${futureTimers.length ? futureTimers.join('、') : '無'}`);
       if (Array.isArray(data1?.party?.members) && data1.party.members.length) {
         const m0 = data1.party.members[0];
@@ -7688,16 +7697,28 @@
         }
       }
 
+      const deadlineTs = Number(b.deadline || 0);
+      const deadlineRemainMs = Math.max(0, deadlineTs - serverTime);
+      // 依實測資料：bossRespawns 對應「重生」機制；spawned=true 代表首領已在場（此時 available 多為 false），
+      // spawned=false 且 deadline > serverTime 則通常表示副本/隊員冷卻仍在倒數。
+      const instanceWaiting = !b.spawned && deadlineRemainMs > 0;
       const noticeHit = inParty && noticeFresh && noticeText.includes('冷卻') &&
         (textMatchesBossName(noticeText, name) || (b.mapName && noticeText.includes(String(b.mapName))));
       const myReady = myCdRemainMs <= 0;
-      const partyCdRemainMs = Math.max(mateCdRemainMs, (partyTimerRemainMs > 0 && myReady) ? partyTimerRemainMs : 0);
-      const partyReady = (b.available !== false) && (partyCdRemainMs <= 0) && !noticeHit;
-      const partyBlockedReason = !partyReady
+      const partyCdRemainMs = inParty
+        ? Math.max(
+            mateCdRemainMs,
+            (partyTimerRemainMs > 0 && myReady) ? partyTimerRemainMs : 0,
+            (instanceWaiting && myReady) ? deadlineRemainMs : 0
+          )
+        : 0;
+      const partyReady = inParty ? ((partyCdRemainMs <= 0) && !noticeHit) : myReady;
+      const partyBlockedReason = (inParty && !partyReady)
         ? (mateCdRemainMs > 0 ? `${mateCdWho} ${formatRemainDuration(mateCdRemainMs)}`
-          : partyTimerRemainMs > 0 && myReady ? `副本/隊伍${formatRemainDuration(partyTimerRemainMs)}`
+          : partyTimerRemainMs > 0 && myReady ? `隊伍${formatRemainDuration(partyTimerRemainMs)}`
+          : instanceWaiting && myReady ? `隊冷/待重生 約${Math.ceil(deadlineRemainMs / 60000)}分`
           : noticeHit ? '近期公告提示冷卻'
-          : '副本冷卻中')
+          : '隊伍冷卻中')
         : '';
       const canChallenge = (inParty && leaveMode !== 'never') ? myReady : (myReady && partyReady);
 
@@ -7753,13 +7774,9 @@
       b.partyLeader = !!p.leader;
       b.partyMembers = Array.isArray(p.members) ? p.members : [];
       b.partyNoticeText = p.notice?.text ? String(p.notice.text) : '';
-    } else if (data?.accountParty?.code) {
-      b.inParty = true;
-      b.partyCode = String(data.accountParty.code).trim().toUpperCase();
-      b.partyLeader = false;
-      b.partyMembers = [];
-      b.partyNoticeText = '';
     } else {
+      // 注意：data.accountParty.code 為帳號層級欄位（可能為同帳號其他角色的隊伍或殘留值），
+      // 不可用來判定目前角色已在組隊內，避免未組隊時誤顯示 12 碼邀請碼。
       b.inParty = false;
       b.partyCode = '';
       b.partyLeader = false;
@@ -7828,7 +7845,7 @@
   async function leavePartyAndSaveCode(syncData) {
     const b = state.boss;
     const p = syncData?.party;
-    let code = String(p?.code || syncData?.accountParty?.code || '').trim().toUpperCase();
+    let code = String(p?.code || '').trim().toUpperCase();
     const isLeader = !!p?.leader;
 
     if (isLeader && !settings.boss.allowLeaderLeave) {
@@ -7987,6 +8004,31 @@
     return null;
   }
 
+  function getActiveGameLogFilter() {
+    const btns = Array.from(document.querySelectorAll('button[data-log-filter]'))
+      .filter(el => !inPanel(el) && isVisible(el));
+    const onBtn = btns.find(el => {
+      if (el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-selected') === 'true') return true;
+      if (el.classList.contains('active') || el.classList.contains('on') || el.classList.contains('selected')) return true;
+      return false;
+    });
+    return onBtn ? String(onBtn.getAttribute('data-log-filter') || '') : '';
+  }
+
+  function switchGameLogFilter(targetFilter) {
+    if (!targetFilter) return false;
+    const btn = Array.from(document.querySelectorAll(`button[data-log-filter="${targetFilter}"]`))
+      .find(el => !inPanel(el) && isVisible(el));
+    if (!btn) return false;
+    if (getActiveGameLogFilter() === targetFilter) return true;
+    try {
+      bossClickSafe(btn);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function isPlayerDeadOnDom() {
     if (findClickableByText(t => /^(立即復活|復活|返回村莊|回到村莊|原地復活)$/.test(t))) return true;
     const hpZeroRe = /HP\s*\[\s*0\s*\//;
@@ -8084,6 +8126,16 @@
 
     await bossSleep(800);
 
+    // 4.5 依設定切換到「系統」精簡紀錄分頁，避免「擊殺首領」訊息被小怪攻擊洗掉
+    let switchedSysLog = false;
+    if (settings.boss.autoSystemLog) {
+      switchedSysLog = switchGameLogFilter('system');
+      if (switchedSysLog) {
+        addLog('[巡邏打王] 已切至「系統」紀錄分頁監測擊殺訊息。');
+        await bossSleep(180);
+      }
+    }
+
     // 5. 進圖後再檢查並嘗試選取 Boss 目標槽位，接著按「開始掛機」
     const slotNow = await bossWait(() => findBossMonsterSlot(boss.name), 2200, 250);
     if (slotNow) {
@@ -8134,6 +8186,10 @@
         missingCount = 0;
       } else {
         missingCount++;
+      }
+
+      if (settings.boss.autoSystemLog && !switchedSysLog && tick <= 3) {
+        switchedSysLog = switchGameLogFilter('system');
       }
 
       const freshLog = findFreshBossKillLog(boss.name, enterAttemptMs);
@@ -8209,10 +8265,10 @@
                 elapsedSec: Math.round((Date.now() - startTs) / 1000)
               };
             }
-            if (entryNow && entryNow.available === false && entryNow.spawned === false) {
+            if (entryNow && entryNow.spawned === false && Number(entryNow.deadline || 0) > sTime) {
               return {
                 status: 'skip',
-                reason: `首領不在場且未重生（av=false, sp=false）`,
+                reason: `首領待重生倒數中（約 ${Math.ceil((Number(entryNow.deadline) - sTime) / 60000)} 分）`,
                 elapsedSec: Math.round((Date.now() - startTs) / 1000)
               };
             }
@@ -8416,6 +8472,7 @@
     let skippedCount = 0;
     let diedFlag = false;
     let lastBossMapId = '';
+    const prevLogFilter = getActiveGameLogFilter();
 
     try {
       b.phaseText = '正在檢查目標 Boss 冷卻與隊伍狀態…';
@@ -8527,6 +8584,9 @@
       }
       return { killedCount, skippedCount, leftParty: leftPartyThisRound, died: diedFlag, error: msg };
     } finally {
+      if (settings.boss.autoSystemLog && prevLogFilter && prevLogFilter !== 'system') {
+        try { switchGameLogFilter(prevLogFilter); } catch (_) { /* ignore */ }
+      }
       b.currentTarget = '';
       b.busy = false;
       renderBossDash();
@@ -8619,7 +8679,12 @@
     });
 
     const activeCode = b.inParty ? b.partyCode : (sp?.code || '');
-    const codeShown = activeCode ? (b.showCodePlain ? activeCode : maskPartyCode(activeCode)) : '尚未記錄';
+    const codeLabel = b.inParty
+      ? '目前隊伍邀請碼（12碼）'
+      : (sp?.code ? '暫存回隊碼（目前未組隊）' : '隊伍邀請碼（12碼）');
+    const codeShown = activeCode
+      ? (b.showCodePlain ? activeCode : maskPartyCode(activeCode))
+      : '未組隊';
     const busyAttr = (b.running || b.busy) ? 'disabled' : '';
 
     el.innerHTML = `
@@ -8638,8 +8703,8 @@
 
         <div style="background:var(--surface-2);border-radius:10px;padding:8px 10px;font-size:11.5px;line-height:1.6">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
-            <span style="color:var(--muted)">原隊伍邀請碼（12碼）</span>
-            <strong style="font-family:ui-monospace,Menlo,monospace;color:var(--accent)">${escapeHtml(codeShown)}</strong>
+            <span style="color:var(--muted)">${escapeHtml(codeLabel)}</span>
+            <strong style="font-family:${activeCode ? 'ui-monospace,Menlo,monospace' : 'inherit'};color:${activeCode ? 'var(--accent)' : 'var(--muted)'}">${escapeHtml(codeShown)}</strong>
           </div>
           ${sp?.originMapName ? `<div style="font-size:10.5px;color:var(--muted)">原地圖：${escapeHtml(sp.originMapName)}${sp.originTeammateName ? `（同圖隊友：${escapeHtml(sp.originTeammateName)}）` : ''}</div>` : ''}
           ${sp?.pendingRejoin && !b.inParty ? `<div style="font-size:10.5px;color:var(--warn);margin-top:2px">⚠️ 偵測到尚未回到原隊伍，可按下方「立即回原隊」。</div>` : ''}
@@ -8652,7 +8717,7 @@
           </div>
         </div>
 
-        ${b.inParty ? `<div style="font-size:10px;color:var(--muted);margin-top:6px;line-height:1.45">說明：遊戲本身的地圖與 sync 主要回傳「個人冷卻」；若隊友剛打完未顯示在副本計時內，採「一律退隊單刷」最保險。</div>` : ''}
+        ${b.inParty ? `<div style="font-size:10px;color:var(--muted);margin-top:6px;line-height:1.45">說明：sync 的成員欄位不含各隊友個人冷卻，副本計時僅供參考；若想穩定避開隊冷阻擋，採「一律退隊單刷」或「偵測隊冷阻擋才退」較保險。</div>` : ''}
         ${b.partyNoticeText ? `<div style="font-size:10.5px;color:var(--warn);margin-top:5px;line-height:1.45">隊伍提示：${escapeHtml(b.partyNoticeText)}</div>` : ''}
       </div>
 
@@ -8686,6 +8751,10 @@
             <div class="hub-setting-row">
               <span>回圖後自動按「開始掛機」</span>
               <button type="button" class="hub-btn-sm ${cfg.resumeAfk ? 'active' : ''}" data-boss-tgl="resumeAfk">${cfg.resumeAfk ? '開啟' : '關閉'}</button>
+            </div>
+            <div class="hub-setting-row">
+              <span>打王時切到「系統」紀錄</span>
+              <button type="button" class="hub-btn-sm ${cfg.autoSystemLog ? 'active' : ''}" data-boss-tgl="autoSystemLog">${cfg.autoSystemLog ? '開啟' : '關閉'}</button>
             </div>
             <div class="hub-setting-row">
               <span>單隻 Boss 戰鬥上限</span>
@@ -8756,7 +8825,7 @@
                   <span>${escapeHtml(x.name)}</span>
                   ${fighting ? '<span class="hub-tag float">挑戰中</span>' : ''}
                 </div>
-                <div class="hub-item-sub">${escapeHtml(x.mapName || x.map)}・擊殺 ${x.clears} 次${x.partyBlockedReason ? `・<span style="color:var(--warn)">${escapeHtml(x.partyBlockedReason)}</span>` : ''}${x.spawned ? '・<span style="color:var(--accent)">已重生</span>' : ''}</div>
+                <div class="hub-item-sub">${escapeHtml(x.mapName || x.map)}・擊殺 ${x.clears} 次${x.partyBlockedReason ? `・<span style="color:var(--warn)">${escapeHtml(x.partyBlockedReason)}</span>` : ''}${x.spawned && x.myReady ? '・<span style="color:var(--accent)">已重生</span>' : ''}</div>
               </div>
               <span class="hub-tag ${badgeCls}" style="flex:none">${escapeHtml(badgeTxt)}</span>
             </div>
