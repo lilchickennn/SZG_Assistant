@@ -1,0 +1,7 @@
+{
+  "version": "2.1.1",
+  "note": "內建 GitHub 自動更新來源（免填帳號／Repo），新增亮燈提醒與「發現新版自動更新」開關",
+  "url": "https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js",
+  "cdnUrl": "https://cdn.jsdelivr.net/gh/lilchickennn/SZG_Assistant@main/szg-helper.user.js",
+  "pagesUrl": "https://lilchickennn.github.io/SZG_Assistant/szg-helper.user.js"
+}
