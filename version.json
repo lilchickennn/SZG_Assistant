@@ -1,6 +1,6 @@
 {
-  "version": "2.2.5",
-  "note": "換角色刷新強制重核對角色 ID 與名稱、打王依角色記憶切換主攻技能（支援抓取圓圈與打完還原）",
+  "version": "2.2.6",
+  "note": "修正技能圓圈點擊跑版（scrollIntoView 防呆）、打完先離圖/回圖再重試還原主攻技能、更新重整加入一次性 replace 防呆",
   "url": "https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js",
   "cdnUrl": "https://cdn.jsdelivr.net/gh/lilchickennn/SZG_Assistant@main/szg-helper.user.js",
   "pagesUrl": "https://lilchickennn.github.io/SZG_Assistant/szg-helper.user.js"

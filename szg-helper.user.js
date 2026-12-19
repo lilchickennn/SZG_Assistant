@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         上漲谷 小幫手
 // @namespace    local.szg08.market-hub
-// @version      2.2.5
-// @description  v2.2.5 換角色同步修正＋打王自動換技能：巡邏刷新/試查強制重核對目前角色 ID 與名稱、依角色各自記憶打王主攻技能（自動讀取畫面 data-fourth-cast 圓圈清單並於打完後還原）、保留目前啟動分頁記憶（不強制跳回比價系統）。
+// @version      2.2.6
+// @description  v2.2.6 技能還原時序與更新重載強化：bossClickSafe 避免對頂部/技能圓圈強制 scrollIntoView 減少跑版、打完王先完成離圖/回圖/切回主控台再重試還原原本主攻技能、更新重整加入 sessionStorage 一次性 location.replace 防呆與掛載看門狗。
 // @match        https://play.szg08.com/game/*
 // @match        https://play.szg08.com/game*
 // @updateURL    https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js
@@ -19,7 +19,7 @@
   /* ==========================================================================
    * 0. 內建自動更新引導器（Self-Bootstrap：現況快取直載 ＋ jsDelivr／GitHub Pages 第二路徑）
    * ========================================================================== */
-  const FILE_VERSION = '2.2.5';
+  const FILE_VERSION = '2.2.6';
   const UPDATE_CACHE_KEY = 'szg_hub_cached_code_v1';
   const UPDATE_META_KEY = 'szg_hub_update_meta_v1';
   const DEFAULT_UPDATE_CONFIG = {
@@ -182,7 +182,7 @@
   /* ==========================================================================
    * 1. 常數與對照表（v1.1 對齊自由市場篩選選單與背包顯示名稱）
    * ========================================================================== */
-  const VERSION = '2.2.5';
+  const VERSION = '2.2.6';
   const ROOT_ID = 'szg-hub-root';
   const SETTINGS_KEY = 'szg_hub_settings_v1';
   const SESSION_KEY = 'szg_hub_session_v1';
@@ -7556,7 +7556,14 @@
     if (BOSS_FORBIDDEN_RE.test(name)) {
       throw new Error(`安全攔截：拒絕自動點擊「${name}」`);
     }
-    try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) { /* ignore */ }
+    const isHudOrSkill = !!(
+      el.hasAttribute?.('data-fourth-cast') ||
+      el.hasAttribute?.('data-hud-preset') ||
+      el.closest?.('nav, [role="navigation"], header')
+    );
+    if (!isHudOrSkill) {
+      try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (_) { /* ignore */ }
+    }
     el.click();
   }
 
@@ -8229,21 +8236,40 @@
 
   async function restoreBossMainSkillAfterPatrol() {
     const prev = state.boss.prevSkillForRestore;
-    state.boss.prevSkillForRestore = null;
     if (!prev) return false;
 
     const charKey = prev.charKey || getBossSkillCharKey();
     const cfg = getBossSkillConfigForChar(charKey);
-    if (!cfg.restoreAfter) return false;
+    if (!cfg.restoreAfter) {
+      state.boss.prevSkillForRestore = null;
+      return false;
+    }
 
-    const target = findSkillCircleByKeyOrLabel(prev.key || prev.label);
+    await leaveBossMapIfInside().catch(() => {});
+    if (!document.getElementById('start') || !isVisible(document.getElementById('start'))) {
+      const homeNav = findTopNavBtn('主控台');
+      if (homeNav) {
+        try { bossClickSafe(homeNav); } catch (_) { /* ignore */ }
+        await bossWait(() => document.getElementById('start') && isVisible(document.getElementById('start')), 3500, 200);
+      }
+    }
+
+    let target = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      target = findSkillCircleByKeyOrLabel(prev.key || prev.label);
+      if (target && target.el) break;
+      await bossSleep(400);
+    }
+
     if (!target || !target.el) {
       addLog(`[巡邏打王] 提醒：打完後找不到原本主攻技能「${prev.label || prev.key}」圓圈，請手動確認。`);
+      state.boss.prevSkillForRestore = null;
       return false;
     }
 
     bossClickSafe(target.el);
-    await bossSleep(300);
+    await bossSleep(350);
+    state.boss.prevSkillForRestore = null;
     addLog(`[巡邏打王] 已還原原本主攻技能 →「${target.label}」。`);
     return true;
   }
@@ -9058,9 +9084,9 @@
         await resumeAfkOnMainScreen();
       }
 
-      await restoreBossMainSkillAfterPatrol().catch(() => {});
+      const restoredSkill = await restoreBossMainSkillAfterPatrol().catch(() => false);
 
-      const summary = `本輪完成：擊殺 ${killedCount} 隻｜略過/逾時 ${skippedCount} 隻${rejoinOk === true ? '｜已回原隊' : rejoinOk === false ? '｜回隊失敗(已留碼)' : soloReturnOk === true ? '｜已回原圖' : soloReturnOk === false ? '｜回原圖失敗' : ''}`;
+      const summary = `本輪完成：擊殺 ${killedCount} 隻｜略過/逾時 ${skippedCount} 隻${rejoinOk === true ? '｜已回原隊' : rejoinOk === false ? '｜回隊失敗(已留碼)' : soloReturnOk === true ? '｜已回原圖' : soloReturnOk === false ? '｜回原圖失敗' : ''}${restoredSkill ? '｜已還原技能' : ''}`;
       b.phaseText = summary;
       setStatus(summary, 1, 1);
       addLog(`[巡邏打王] ${summary}`);
@@ -9874,6 +9900,7 @@
         meta.justUpdatedTo = downloadedVer;
         meta.justUpdatedAt = Date.now();
         bootWriteMeta(meta);
+        try { sessionStorage.setItem('szg_hub_reload_once_v2', downloadedVer); } catch (_) { /* ignore */ }
         addLog(`已從 ${usedLabel} 下載並驗證 v${downloadedVer}（快取讀回確認完成），即將重新整理…`);
         setStatus(`已更新至 v${downloadedVer}，重新整理中…`);
         await sleep(350);
@@ -13930,6 +13957,9 @@
         : 'scan'
       );
       window.__szgMarketHubMounted = !!document.getElementById(ROOT_ID);
+      if (window.__szgMarketHubMounted) {
+        try { sessionStorage.removeItem('szg_hub_reload_once_v2'); } catch (_) { /* ignore */ }
+      }
     } catch (err) {
       bootDone = false;
       try { console.error('[SZG Helper] buildUI 異常：', err); } catch (_) { /* ignore */ }
@@ -14079,6 +14109,12 @@
               return;
             }
             if (!document.getElementById('szg-hub-root') && !window.__szgMarketHubMounted) {
+              let reloadGuard = '';
+              try { reloadGuard = sessionStorage.getItem('szg_hub_reload_once_v2') || ''; } catch (_) { /* ignore */ }
+              if (reloadGuard === cachedVer) {
+                try { sessionStorage.removeItem('szg_hub_reload_once_v2'); } catch (_) { /* ignore */ }
+                try { window.location.replace(window.location.href); return; } catch (_) { /* ignore */ }
+              }
               rt.delegated = false;
               rt.activeSource = 'local';
               rt.activeVersion = FILE_VERSION;
