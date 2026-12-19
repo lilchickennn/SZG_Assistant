@@ -1,6 +1,6 @@
 {
-  "version": "2.2.6",
-  "note": "修正技能圓圈點擊跑版（scrollIntoView 防呆）、打完先離圖/回圖再重試還原主攻技能、更新重整加入一次性 replace 防呆",
+  "version": "2.2.7",
+  "note": "修復打王後未還原原主攻技能（改 4 層偵測＋新增「打完還原成」指定）、刷新自動抓圓圈、手動停止仍可還原技能、節流戰鬥中 /api/account 請求",
   "url": "https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js",
   "cdnUrl": "https://cdn.jsdelivr.net/gh/lilchickennn/SZG_Assistant@main/szg-helper.user.js",
   "pagesUrl": "https://lilchickennn.github.io/SZG_Assistant/szg-helper.user.js"

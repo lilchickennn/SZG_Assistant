@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         上漲谷 小幫手
 // @namespace    local.szg08.market-hub
-// @version      2.2.6
-// @description  v2.2.6 技能還原時序與更新重載強化：bossClickSafe 避免對頂部/技能圓圈強制 scrollIntoView 減少跑版、打完王先完成離圖/回圖/切回主控台再重試還原原本主攻技能、更新重整加入 sessionStorage 一次性 location.replace 防呆與掛載看門狗。
+// @version      2.2.7
+// @description  v2.2.7 打王技能還原修復與巡邏效能優化：改採 4 層原主攻辨識（支援圓圈高亮、主攻標籤、雙圓圈推算與新增「打完還原成」手動指定）並於巡邏出發前即先記錄原技能、手動停止時仍可穩定還原、刷新狀態自動補抓圓圈，並節流戰鬥中 /api/account 呼叫減少一半請求。
 // @match        https://play.szg08.com/game/*
 // @match        https://play.szg08.com/game*
 // @updateURL    https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js
@@ -19,7 +19,7 @@
   /* ==========================================================================
    * 0. 內建自動更新引導器（Self-Bootstrap：現況快取直載 ＋ jsDelivr／GitHub Pages 第二路徑）
    * ========================================================================== */
-  const FILE_VERSION = '2.2.6';
+  const FILE_VERSION = '2.2.7';
   const UPDATE_CACHE_KEY = 'szg_hub_cached_code_v1';
   const UPDATE_META_KEY = 'szg_hub_update_meta_v1';
   const DEFAULT_UPDATE_CONFIG = {
@@ -182,7 +182,7 @@
   /* ==========================================================================
    * 1. 常數與對照表（v1.1 對齊自由市場篩選選單與背包顯示名稱）
    * ========================================================================== */
-  const VERSION = '2.2.6';
+  const VERSION = '2.2.7';
   const ROOT_ID = 'szg-hub-root';
   const SETTINGS_KEY = 'szg_hub_settings_v1';
   const SESSION_KEY = 'szg_hub_session_v1';
@@ -482,7 +482,7 @@
       soloReturnOriginMap: true, // 單人巡邏打完王後自動返回出發原地圖
       resumeAfk: true,           // 回圖後自動按下「開始掛機」
       autoSystemLog: true,       // 打王時自動切換到「系統」紀錄分頁，避免擊殺訊息被洗版
-      skillByChar: {},           // { [charKey]: { bossSkill: '', restoreAfter: true } }
+      skillByChar: {},           // { [charKey]: { bossSkill: '', returnSkill: '', restoreAfter: true } }
       skipOnCooldown: true,      // 遇到冷卻中或無法進入時自動略過
       fightTimeoutSec: 180,      // 單隻 Boss 最長戰鬥逾時秒數
       patrolMode: 'once',        // once | loop
@@ -614,6 +614,7 @@
             if (v && typeof v === 'object') {
               cleanMap[String(k)] = {
                 bossSkill: String(v.bossSkill || ''),
+                returnSkill: String(v.returnSkill || ''),
                 restoreAfter: v.restoreAfter !== false
               };
             }
@@ -677,6 +678,7 @@
       currentTarget: '',
       serverTime: 0,
       syncedAt: 0,
+      lastCharCheckAt: 0,
       currentMap: '',
       currentMapName: '',
       currentMapNameFor: '',
@@ -7808,9 +7810,14 @@
     });
   }
 
-  async function fetchBossSync() {
+  async function fetchBossSync(opts = {}) {
     const prevCharId = state.characterId ? String(state.characterId) : '';
-    const resolvedId = await resolveAccountCharacterId().catch(() => null);
+    const shouldCheckChar = !prevCharId || opts.checkChar === true || (Date.now() - (state.boss.lastCharCheckAt || 0) > 30000);
+    let resolvedId = null;
+    if (shouldCheckChar) {
+      resolvedId = await resolveAccountCharacterId().catch(() => null);
+      state.boss.lastCharCheckAt = Date.now();
+    }
     const charId = resolvedId || state.characterId;
     if (resolvedId && prevCharId && String(resolvedId) !== prevCharId) {
       state.characterId = resolvedId;
@@ -7897,7 +7904,8 @@
       renderBossDash();
     }
     try {
-      const data = await fetchBossSync();
+      const data = await fetchBossSync({ checkChar: true });
+      scanFourthCastSkillCircles();
       const readyCount = state.boss.bossList.filter(x => x.myReady).length;
       state.boss.phaseText = `已同步 ${state.boss.bossList.length} 隻 Boss（個人可挑戰 ${readyCount} 隻）`;
       if (!silent) {
@@ -8143,6 +8151,7 @@
     const entry = map && typeof map === 'object' ? map[charKey] : null;
     return {
       bossSkill: entry?.bossSkill ? String(entry.bossSkill) : '',
+      returnSkill: entry?.returnSkill ? String(entry.returnSkill) : '',
       restoreAfter: entry?.restoreAfter !== false
     };
   }
@@ -8154,6 +8163,7 @@
     const cur = getBossSkillConfigForChar(charKey);
     settings.boss.skillByChar[charKey] = {
       bossSkill: patch.bossSkill != null ? String(patch.bossSkill) : cur.bossSkill,
+      returnSkill: patch.returnSkill != null ? String(patch.returnSkill) : cur.returnSkill,
       restoreAfter: patch.restoreAfter != null ? !!patch.restoreAfter : cur.restoreAfter
     };
     saveSettings();
@@ -8170,7 +8180,15 @@
       seen.add(key);
       const rawText = norm(el.getAttribute('aria-label') || el.textContent || '');
       const label = rawText.replace(/^施放\s*/, '').trim() || key;
-      list.push({ key, label, rawText, el });
+      const cls = typeof el.className === 'string' ? el.className : '';
+      const active = (
+        el.getAttribute('aria-pressed') === 'true' ||
+        el.getAttribute('aria-selected') === 'true' ||
+        el.getAttribute('data-active') === 'true' ||
+        el.getAttribute('data-selected') === 'true' ||
+        /(^|\s|-|_)(active|selected|current|equipped|on)(\s|$|-|_)/i.test(cls)
+      );
+      list.push({ key, label, rawText, active, el });
     }
     if (list.length) {
       state.boss.skillOptions = list.map(({ key, label, rawText }) => ({ key, label, rawText }));
@@ -8178,28 +8196,83 @@
     return list;
   }
 
-  function readCurrentMainAttackSkillFromMainLabelOnly() {
-    const nodes = Array.from(document.querySelectorAll('div, p, span'))
-      .filter(el => !inPanel(el) && isVisible(el) && norm(el.textContent) === '主攻');
-    for (const lbl of nodes) {
-      const parent = lbl.parentElement;
-      if (!parent) continue;
-      const sibs = Array.from(parent.children || []).filter(c => c !== lbl && isVisible(c));
-      for (const s of sibs) {
-        const t = norm(s.textContent || '');
-        if (t && t.length <= 24) return t;
+  function readCurrentMainAttackSkillFromDom() {
+    const nodes = Array.from(document.querySelectorAll('div, p, span, label, dt, strong, b, td, th'))
+      .filter(el => !inPanel(el) && isVisible(el));
+    for (const el of nodes) {
+      if (el.children && el.children.length > 4) continue;
+      const t = spacedText(el);
+      if (!t || t.length > 36) continue;
+      if (t === '主攻') {
+        let box = el.parentElement;
+        for (let depth = 0; depth < 2 && box && box !== document.body; depth++) {
+          const sibs = Array.from(box.children || []).filter(c => c !== el && !c.contains(el) && isVisible(c));
+          for (const s of sibs) {
+            const st = spacedText(s).replace(/^主攻\s*/, '').trim();
+            if (st && st !== '主攻' && st.length <= 24) return st;
+          }
+          box = box.parentElement;
+        }
+      } else {
+        const m = t.match(/^主攻\s+(.+)$/);
+        if (m && m[1] && m[1].length <= 24) return norm(m[1]);
       }
     }
     return '';
   }
 
-  function findSkillCircleByKeyOrLabel(target) {
+  function findSkillCircleByKeyOrLabel(target, circlesOverride = null) {
     if (!target) return null;
-    const circles = scanFourthCastSkillCircles();
+    const circles = circlesOverride || scanFourthCastSkillCircles();
     const byKey = circles.find(c => c.key === target);
     if (byKey) return byKey;
     const byLabel = circles.find(c => c.label === target || c.rawText === target);
-    return byLabel || null;
+    if (byLabel) return byLabel;
+    return circles.find(c => target.includes(c.label) || c.label.includes(target)) || null;
+  }
+
+  function detectCurrentMainSkillCircle(targetKeyToExclude = '') {
+    const circles = scanFourthCastSkillCircles();
+    // 1. 優先檢查圓圈按鈕本身的高亮／啟用屬性
+    const activeCircle = circles.find(c => c.active);
+    if (activeCircle) return { key: activeCircle.key, label: activeCircle.label, source: 'circle-active' };
+
+    // 2. 讀取主畫面「主攻」標籤旁的技能名稱並反查圓圈
+    const domName = readCurrentMainAttackSkillFromDom();
+    if (domName) {
+      const matched = findSkillCircleByKeyOrLabel(domName, circles);
+      if (matched) return { key: matched.key, label: matched.label, source: 'dom-main-label' };
+      return { key: '', label: domName, source: 'dom-main-text' };
+    }
+
+    // 3. 若畫面僅有 2 顆圓圈，排除打王目標圓圈後的另一顆即為原主攻
+    if (targetKeyToExclude && circles.length === 2) {
+      const other = circles.find(c => c.key !== targetKeyToExclude && c.label !== targetKeyToExclude);
+      if (other) return { key: other.key, label: other.label, source: 'two-circle-deduce' };
+    }
+    return null;
+  }
+
+  function captureOriginMainSkillBeforePatrol() {
+    const charKey = getBossSkillCharKey();
+    const cfg = getBossSkillConfigForChar(charKey);
+    if (!cfg.bossSkill || !cfg.restoreAfter) return null;
+
+    if (cfg.returnSkill) {
+      const pinned = findSkillCircleByKeyOrLabel(cfg.returnSkill);
+      const rec = { key: pinned?.key || cfg.returnSkill, label: pinned?.label || cfg.returnSkill, charKey, source: 'manual-return' };
+      state.boss.prevSkillForRestore = rec;
+      return rec;
+    }
+
+    const detected = detectCurrentMainSkillCircle(cfg.bossSkill);
+    if (detected && (detected.key || detected.label)) {
+      const rec = { key: detected.key, label: detected.label, charKey, source: detected.source };
+      state.boss.prevSkillForRestore = rec;
+      addLog(`[巡邏打王] 已記住出發前主攻技能「${rec.label || rec.key}」（來源：${rec.source}）。`);
+      return rec;
+    }
+    return null;
   }
 
   async function switchBossMainSkillBeforeFight(bossName = '') {
@@ -8213,19 +8286,24 @@
       return false;
     }
 
-    const beforeMainName = readCurrentMainAttackSkillFromMainLabelOnly();
-    const beforeCircle = beforeMainName ? findSkillCircleByKeyOrLabel(beforeMainName) : null;
-    if (beforeCircle && beforeCircle.key === target.key) {
-      return false;
+    if (cfg.restoreAfter && !state.boss.prevSkillForRestore) {
+      if (cfg.returnSkill) {
+        const pinned = findSkillCircleByKeyOrLabel(cfg.returnSkill);
+        state.boss.prevSkillForRestore = { key: pinned?.key || cfg.returnSkill, label: pinned?.label || cfg.returnSkill, charKey, source: 'manual-return' };
+      } else {
+        const detected = detectCurrentMainSkillCircle(target.key);
+        if (detected && (detected.key || detected.label) && detected.key !== target.key) {
+          state.boss.prevSkillForRestore = { key: detected.key, label: detected.label, charKey, source: detected.source };
+          addLog(`[巡邏打王] 已記住出發前主攻技能「${detected.label || detected.key}」${bossName ? `（打 ${bossName} 前・${detected.source}）` : ''}。`);
+        } else if (!detected) {
+          addLog('[巡邏打王] 提醒：無法自動辨識出發前主攻技能，若打完需還原請於「打完還原成」指定練功技能。');
+        }
+      }
     }
 
-    if (cfg.restoreAfter && !state.boss.prevSkillForRestore) {
-      const prevKey = beforeCircle?.key || '';
-      const prevLabel = beforeCircle?.label || beforeMainName || '';
-      if (prevKey || prevLabel) {
-        state.boss.prevSkillForRestore = { key: prevKey, label: prevLabel, charKey };
-        addLog(`[巡邏打王] 已記住出發前主攻技能「${prevLabel || prevKey}」${bossName ? `（打 ${bossName} 前）` : ''}。`);
-      }
+    const curNow = detectCurrentMainSkillCircle('');
+    if (curNow && curNow.key === target.key) {
+      return false;
     }
 
     bossClickSafe(target.el);
@@ -8235,30 +8313,42 @@
   }
 
   async function restoreBossMainSkillAfterPatrol() {
-    const prev = state.boss.prevSkillForRestore;
-    if (!prev) return false;
-
-    const charKey = prev.charKey || getBossSkillCharKey();
+    const charKey = state.boss.prevSkillForRestore?.charKey || getBossSkillCharKey();
     const cfg = getBossSkillConfigForChar(charKey);
     if (!cfg.restoreAfter) {
       state.boss.prevSkillForRestore = null;
       return false;
     }
 
-    await leaveBossMapIfInside().catch(() => {});
+    let prev = state.boss.prevSkillForRestore;
+    if (!prev && cfg.bossSkill && cfg.returnSkill) {
+      prev = { key: cfg.returnSkill, label: cfg.returnSkill, charKey, source: 'manual-return' };
+    }
+    if (!prev) {
+      if (cfg.bossSkill) {
+        addLog('[巡邏打王] 未記錄到出發前主攻技能（且未指定「打完還原成」），略過技能還原。');
+      }
+      return false;
+    }
+
+    // 確保在主控台畫面（使用不受 stop 中斷的短等待，確保手動停止也能順利還原）
     if (!document.getElementById('start') || !isVisible(document.getElementById('start'))) {
       const homeNav = findTopNavBtn('主控台');
       if (homeNav) {
         try { bossClickSafe(homeNav); } catch (_) { /* ignore */ }
-        await bossWait(() => document.getElementById('start') && isVisible(document.getElementById('start')), 3500, 200);
+        const t0 = Date.now();
+        while (Date.now() - t0 < 3000) {
+          if (document.getElementById('start') && isVisible(document.getElementById('start'))) break;
+          await sleep(200);
+        }
       }
     }
 
     let target = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 4; attempt++) {
       target = findSkillCircleByKeyOrLabel(prev.key || prev.label);
       if (target && target.el) break;
-      await bossSleep(400);
+      await sleep(350);
     }
 
     if (!target || !target.el) {
@@ -8268,7 +8358,7 @@
     }
 
     bossClickSafe(target.el);
-    await bossSleep(350);
+    await sleep(350);
     state.boss.prevSkillForRestore = null;
     addLog(`[巡邏打王] 已還原原本主攻技能 →「${target.label}」。`);
     return true;
@@ -8970,7 +9060,7 @@
     try {
       b.phaseText = '正在檢查目標 Boss 冷卻與隊伍狀態…';
       renderBossDash();
-      const syncData = await fetchBossSync();
+      const syncData = await fetchBossSync({ checkChar: true });
       const allBosses = b.bossList || [];
       if (!allBosses.length) throw new Error('未能讀到 Boss 重生清單');
 
@@ -8995,6 +9085,10 @@
         setStatus(msg);
         return { killedCount: 0, skippedCount: targets.length, leftParty: false, died: false };
       }
+
+      // 出發前趁仍在主畫面先記錄原本主攻技能（切到隊伍／地圖頁後主畫面會暫時隱藏）
+      b.prevSkillForRestore = null;
+      captureOriginMainSkillBeforePatrol();
 
       addLog(`[巡邏打王] 開始巡邏（${b.inParty ? '組隊中・一律先記碼退隊再打王' : `單人模式${soloOriginMap ? `・出發地圖 ${soloOriginMapName || soloOriginMap}` : ''}`}）：預計挑戰 ${eligible.map(x => x.name).join('、')}（共 ${eligible.length} 隻）。`);
 
@@ -9254,6 +9348,7 @@
           const sc = getBossSkillConfigForChar(ck);
           const opts = Array.isArray(b.skillOptions) ? b.skillOptions : [];
           const hasSavedNotInOpts = sc.bossSkill && !opts.some(o => o.key === sc.bossSkill || o.label === sc.bossSkill);
+          const hasRetNotInOpts = sc.returnSkill && !opts.some(o => o.key === sc.returnSkill || o.label === sc.returnSkill);
           return `
             <div class="hub-setting-row">
               <span>打王主攻（${escapeHtml(state.characterName || '目前角色')}）</span>
@@ -9267,6 +9362,16 @@
               <span>打完還原原本主攻</span>
               <button type="button" class="hub-btn-sm ${sc.restoreAfter ? 'active' : ''}" data-boss-skill-restore ${busyAttr}>${sc.restoreAfter ? '開啟' : '關閉'}</button>
             </div>
+            ${sc.restoreAfter ? `
+              <div class="hub-setting-row">
+                <span>打完還原成</span>
+                <select class="hub-select" data-boss-skill-ret ${busyAttr}>
+                  <option value="" ${!sc.returnSkill ? 'selected' : ''}>自動偵測出發前主攻</option>
+                  ${hasRetNotInOpts ? `<option value="${escapeHtml(sc.returnSkill)}" selected>${escapeHtml(sc.returnSkill)}（已存）</option>` : ''}
+                  ${opts.map(o => `<option value="${escapeHtml(o.key)}" ${sc.returnSkill === o.key ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('')}
+                </select>
+              </div>
+            ` : ''}
             <div style="font-size:10px;color:var(--muted);line-height:1.45">
               ${opts.length ? `已抓到 ${opts.length} 顆圓圈：${opts.map(o => escapeHtml(o.label)).join('、')}` : '尚未抓到畫面圓圈，可先切回遊戲主畫面點「抓取圓圈」。'}
               ${b.prevSkillForRestore ? `<br><span style="color:var(--accent)">暫存還原技能：${escapeHtml(b.prevSkillForRestore.label || b.prevSkillForRestore.key)}</span>` : ''}
@@ -9412,6 +9517,11 @@
     el.querySelector('[data-boss-skill-restore]')?.addEventListener('click', () => {
       const cur = getBossSkillConfigForChar();
       setBossSkillConfigForChar({ restoreAfter: !cur.restoreAfter });
+      renderBossDash();
+    });
+    el.querySelector('[data-boss-skill-ret]')?.addEventListener('change', e => {
+      setBossSkillConfigForChar({ returnSkill: e.target.value || '' });
+      addLog(`[巡邏打王] 已更新角色「${state.characterName || '目前角色'}」打完還原技能：${e.target.value || '自動偵測出發前主攻'}。`);
       renderBossDash();
     });
     el.querySelector('[data-boss-act="probe-api"]')?.addEventListener('click', probeBossRespawnsApi);
