@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         上漲谷 小幫手
 // @namespace    local.szg08.market-hub
-// @version      2.2.8
-// @description  v2.2.8 比價精準度與速度升級＋更新啟動強化：修正裝備次低價口徑不一致問題（保證次低 ≥ 主報價並新增裝備急售提醒）、消耗品自動依市場對比跳過小量低價脫手單改跟大量價、新增「流暢」比價節奏與純品名快取、展開小幫手／切回分頁自動背景檢查更新、改用帶參數新導航重載修復 Safari 更新後第一次未帶起問題。
+// @version      3.0.0
+// @description  v3.0.0 三大模組穩定里程碑（自由市場比價上架＋交易所量化/AI/賭狗專區＋巡邏打王與換技能＋GitHub雙路徑自動更新）：強化消耗品小量脫手單偵測（無視同價小單堆積）、補齊無NPC價裝備之三低與急售標示、CSV 同步匯出次低／第三低與略過小量備註、切入巡邏打王自動背景覆核角色與冷卻。
 // @match        https://play.szg08.com/game/*
 // @match        https://play.szg08.com/game*
 // @updateURL    https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js
@@ -19,7 +19,7 @@
   /* ==========================================================================
    * 0. 內建自動更新引導器（Self-Bootstrap：現況快取直載 ＋ jsDelivr／GitHub Pages 第二路徑）
    * ========================================================================== */
-  const FILE_VERSION = '2.2.8';
+  const FILE_VERSION = '3.0.0';
   const UPDATE_CACHE_KEY = 'szg_hub_cached_code_v1';
   const UPDATE_META_KEY = 'szg_hub_update_meta_v1';
   const DEFAULT_UPDATE_CONFIG = {
@@ -182,7 +182,7 @@
   /* ==========================================================================
    * 1. 常數與對照表（v1.1 對齊自由市場篩選選單與背包顯示名稱）
    * ========================================================================== */
-  const VERSION = '2.2.8';
+  const VERSION = '3.0.0';
   const ROOT_ID = 'szg-hub-root';
   const SETTINGS_KEY = 'szg_hub_settings_v1';
   const SESSION_KEY = 'szg_hub_session_v1';
@@ -2739,7 +2739,7 @@
       for (let i = 0; i < sorted.length; i++) {
         const cur = sorted[i];
         const curQty = Math.max(1, Number(cur.quantity) || 1);
-        const ahead = sorted.slice(i + 1, i + 5).filter(x => x.price > cur.price);
+        const ahead = sorted.slice(i + 1).filter(x => x.price > cur.price).slice(0, 5);
         const refBulkQty = ahead.reduce((mx, x) => Math.max(mx, Math.max(1, Number(x.quantity) || 1)), 0);
         const smallCap = Math.min(30, Math.max(2, Math.floor(refBulkQty * 0.05)));
         if (refBulkQty >= 20 && curQty <= smallCap && refBulkQty >= curQty * 10) {
@@ -2819,23 +2819,32 @@
     const rows = [[
       '分類', '品名', '背包數量', '比對屬性', '我的素質', '可升級次數',
       '浮動（第一屬性）', '浮動明細', '比對結果', '市場最低價',
-      '建議上架價', '稅後實拿(95%)', 'NPC出售價', '市場素質',
-      '市場可升級次數', '賣家', '掃描頁數'
+      '次低價', '第三低價', '建議上架價', '稅後實拿(95%)', 'NPC出售價',
+      '市場素質', '市場可升級次數', '賣家', '備註', '掃描頁數'
     ]];
     sortResults(state.results).forEach(row => {
       const sugPrice = defaultListPrice(row);
       const netPrice = sugPrice > 0 ? Math.floor(sugPrice * 0.95) : '';
+      const secondP = row.marketSecondPrice != null ? row.marketSecondPrice : '';
+      const thirdP = row.marketThirdPrice != null ? row.marketThirdPrice : '';
       if (row.category === 'consumable') {
+        const skipList = Array.isArray(row.skippedSmallLots) ? row.skippedSmallLots : [];
+        const note = skipList.length
+          ? `略過${skipList.length}筆小量(${skipList.slice(0, 2).map(s => `${s.price}×${s.qty}`).join('/')})`
+          : '';
         rows.push([
           '消耗', row.name, row.count, '', '', '', '', '',
-          row.listing ? '最低單價' : '無符合',
+          row.listing ? (skipList.length ? '大量主流價' : '最低單價') : '無符合',
           row.listing ? row.listing.price : '',
+          secondP,
+          thirdP,
           sugPrice || '',
           netPrice,
           '',
           row.listing ? `估值 ${row.listing.price * row.count}` : '',
           '',
           row.listing ? row.listing.seller : '',
+          note,
           row.pagesScanned
         ]);
         return;
@@ -2848,6 +2857,8 @@
         : row.matchType === 'near' ? '最接近高於'
         : row.matchType === 'lowered' ? `降階 -${row.loweredBy || ''}`
         : row.matchType === 'nameonly' ? '未過濾' : '無符合';
+      const equipNote = (row.listing && row.marketSecondPrice && row.listing.price < row.marketSecondPrice * 0.8)
+        ? '首低疑急售' : '';
       rows.push([
         `${CATEGORY_LABELS[row.category] || '其他'}・${row.part}`,
         row.name,
@@ -2859,12 +2870,15 @@
         row.floatDiffs ? row.selected.map((n, i) => `${n} ${floatValueText(row.floatDiffs[i])}`).join('・') : '',
         matchLabel,
         row.listing ? row.listing.price : '',
+        secondP,
+        thirdP,
         sugPrice || '',
         netPrice,
         row.sellPrice != null ? row.sellPrice : '',
         marketStats,
         row.listing && row.listing.scrolls != null ? row.listing.scrolls : '',
         row.listing ? row.listing.seller : '',
+        equipNote,
         row.pagesScanned
       ]);
     });
@@ -3168,7 +3182,6 @@
     return {
       marketCount: samePrices.length,
       marketMedian: samePrices.length ? samePrices[Math.floor(samePrices.length / 2)] : null,
-      marketSecondPrice: samePrices.length >= 2 ? samePrices[1] : null,
       marketSellers: sellerNames.length,
       marketTopShare: sameListings.length && sellerNames.length
         ? Math.max(...sellerNames.map(n => sellers[n])) / sameListings.length : null
@@ -11325,7 +11338,8 @@
       showPage(settings.bossPage || 'boss_dash');
       renderBossDash();
       renderBossLog();
-      if (!state.boss.bossList.length && !state.boss.loading) refreshBossStatus(true);
+      const bossStale = !state.boss.bossList.length || (Date.now() - (state.boss.syncedAt || 0) > 15000);
+      if (bossStale && !state.boss.loading && !state.boss.running && !state.boss.busy) refreshBossStatus(true);
     } else {
       const target = PAGE_ORDER.includes(state.page) ? state.page : 'scan';
       showPage(target);
@@ -12325,10 +12339,10 @@
 
     const leftMeta = [];
     if (row.sellPrice != null) leftMeta.push(`NPC 出售 ${formatNumber(row.sellPrice)}`);
-    if (hasNpc && row.marketSecondPrice != null) {
+    if (row.marketSecondPrice != null && (hasNpc || row.category !== 'consumable')) {
       const thirdPart = row.marketThirdPrice != null ? `／三低 ${formatCompactPrice(row.marketThirdPrice)}` : '';
       const dumpWarn = (row.listing && row.listing.price < row.marketSecondPrice * 0.8) ? '（首低疑急售）' : '';
-      leftMeta.push(`次低 ${formatCompactPrice(row.marketSecondPrice)}${thirdPart}${dumpWarn}`);
+      leftMeta.push(`${hasNpc ? `次低 ${formatCompactPrice(row.marketSecondPrice)}` : ''}${hasNpc ? thirdPart : (row.marketThirdPrice != null ? `三低 ${formatCompactPrice(row.marketThirdPrice)}` : '')}${dumpWarn}`.replace(/^／/, ''));
     }
     if (!hasNpc && row.listing) leftMeta.push(`稅後總值 ${formatCompactPrice(Math.floor(refPrice * 0.95) * row.count)}`);
 
