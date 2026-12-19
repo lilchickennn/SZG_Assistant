@@ -1,6 +1,6 @@
 {
-  "version": "2.2.3",
-  "note": "回隊支援自動判斷「最多隊友所在地圖」一鍵同圖、清除舊版殘留 accountParty 12碼（未組隊顯示未組隊）、收緊誤觸回圖與強化換圖日誌",
+  "version": "2.2.4",
+  "note": "單人打完王自動回原地圖並恢復掛機、組隊中強制一律先記碼退隊再打王、修復更新重整後第一時間未顯示小幫手問題",
   "url": "https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js",
   "cdnUrl": "https://cdn.jsdelivr.net/gh/lilchickennn/SZG_Assistant@main/szg-helper.user.js",
   "pagesUrl": "https://lilchickennn.github.io/SZG_Assistant/szg-helper.user.js"

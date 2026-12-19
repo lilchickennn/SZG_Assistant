@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         上漲谷 小幫手
 // @namespace    local.szg08.market-hub
-// @version      2.2.3
-// @description  v2.2.3 巡邏打王升級：回隊改支援自動判斷「最多隊友所在地圖」一鍵同圖（含掛機人數與原圖平手判定）、升級暫存碼結構至 v2 並自動清除舊版殘留的 accountParty 12碼（未組隊固定顯示「未組隊」）、加強換圖追蹤日誌與修正 stale pendingRejoin 誤觸回圖。
+// @version      2.2.4
+// @description  v2.2.4 巡邏打王與更新啟動強化：單人打完王自動透過世界地圖選單返回出發原圖並恢復掛機、組隊中強制一律先記碼退隊再打王（含進圖前雙重防呆）、修復按「立即更新」重整後第一時間未顯示小幫手問題（加入 DOM/pageshow 重試、快取讀回驗證與 UI 掛載看門狗）。
 // @match        https://play.szg08.com/game/*
 // @match        https://play.szg08.com/game*
 // @updateURL    https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js
@@ -19,7 +19,7 @@
   /* ==========================================================================
    * 0. 內建自動更新引導器（Self-Bootstrap：現況快取直載 ＋ jsDelivr／GitHub Pages 第二路徑）
    * ========================================================================== */
-  const FILE_VERSION = '2.2.3';
+  const FILE_VERSION = '2.2.4';
   const UPDATE_CACHE_KEY = 'szg_hub_cached_code_v1';
   const UPDATE_META_KEY = 'szg_hub_update_meta_v1';
   const DEFAULT_UPDATE_CONFIG = {
@@ -124,7 +124,6 @@
       const s = document.createElement('script');
       s.src = bustUrl;
       s.async = true;
-      s.crossOrigin = 'anonymous';
       s.setAttribute('data-szg-hub-remote', targetVer);
 
       let settled = false;
@@ -133,21 +132,26 @@
         settled = true;
         try { s.remove(); } catch (_) { /* ignore */ }
         loadAt(idx + 1);
-      }, 6500);
+      }, 10000);
 
       s.onload = () => {
-        setTimeout(() => {
+        const waitStart = Date.now();
+        (function pollLoaded() {
           if (settled) return;
           if (window.__szgMarketHubLoaded) {
             settled = true;
             clearTimeout(timer);
-          } else {
+            return;
+          }
+          if (Date.now() - waitStart >= 400) {
             settled = true;
             clearTimeout(timer);
             try { s.remove(); } catch (_) { /* ignore */ }
             loadAt(idx + 1);
+            return;
           }
-        }, 80);
+          setTimeout(pollLoaded, 40);
+        })();
       };
 
       s.onerror = () => {
@@ -170,14 +174,15 @@
     loadAt(0);
   }
 
-  function __szgMainApp() {
-    if (window.__szgMarketHubLoaded) return;
+  function __szgMainApp(forceRemount = false) {
+    if (window.__szgMarketHubLoaded && !forceRemount) return;
     window.__szgMarketHubLoaded = true;
+    window.__szgMarketHubMounted = false;
 
   /* ==========================================================================
    * 1. 常數與對照表（v1.1 對齊自由市場篩選選單與背包顯示名稱）
    * ========================================================================== */
-  const VERSION = '2.2.3';
+  const VERSION = '2.2.4';
   const ROOT_ID = 'szg-hub-root';
   const SETTINGS_KEY = 'szg_hub_settings_v1';
   const SESSION_KEY = 'szg_hub_session_v1';
@@ -474,6 +479,7 @@
       rejoinAfterPatrol: true,   // 巡邏結束後自動用12碼邀請碼回原隊
       returnOriginMap: true,     // （相容保留）回原隊後是否自動一鍵同圖
       returnMapMode: 'majority', // majority（最多隊友在地圖） | origin（出發原圖） | off（不換圖）
+      soloReturnOriginMap: true, // 單人巡邏打完王後自動返回出發原地圖
       resumeAfk: true,           // 回圖後自動按下「開始掛機」
       autoSystemLog: true,       // 打王時自動切換到「系統」紀錄分頁，避免擊殺訊息被洗版
       skipOnCooldown: true,      // 遇到冷卻中或無法進入時自動略過
@@ -586,14 +592,12 @@
           base.boss.selectedMobs = sb.selectedMobs.filter(x => typeof x === 'string' && x.trim()).slice(0, 60);
         }
         if (['all', 'ready', 'selected'].includes(sb.filterMode)) base.boss.filterMode = sb.filterMode;
-        ['leavePartyBefore', 'allowLeaderLeave', 'rejoinAfterPatrol', 'returnOriginMap', 'resumeAfk', 'autoSystemLog', 'skipOnCooldown', 'settingsOpen'].forEach(k => {
+        ['leavePartyBefore', 'allowLeaderLeave', 'rejoinAfterPatrol', 'returnOriginMap', 'soloReturnOriginMap', 'resumeAfk', 'autoSystemLog', 'skipOnCooldown', 'settingsOpen'].forEach(k => {
           if (typeof sb[k] === 'boolean') base.boss[k] = sb[k];
         });
-        if (['always', 'smart', 'never'].includes(sb.leaveMode)) {
-          base.boss.leaveMode = sb.leaveMode;
-        } else if (typeof sb.leavePartyBefore === 'boolean') {
-          base.boss.leaveMode = sb.leavePartyBefore ? 'always' : 'never';
-        }
+        // 組隊保護：一律先記碼退隊再打王，避免影響原隊伍冷卻與副本
+        base.boss.leavePartyBefore = true;
+        base.boss.leaveMode = 'always';
         if (['majority', 'origin', 'off'].includes(sb.returnMapMode)) {
           base.boss.returnMapMode = sb.returnMapMode;
         } else if (typeof sb.returnOriginMap === 'boolean') {
@@ -661,7 +665,9 @@
       syncedAt: 0,
       currentMap: '',
       currentMapName: '',
+      currentMapNameFor: '',
       bossReturnMap: '',
+      mapRouteCache: {},
       inParty: false,
       partyCode: '',
       partyLeader: false,
@@ -7792,7 +7798,10 @@
     b.currentMap = String(char.map || '');
     b.bossReturnMap = String(char.bossReturnMap || '');
     const domMapName = readCurrentMapNameFromDom();
-    if (domMapName) b.currentMapName = domMapName;
+    if (domMapName) {
+      b.currentMapName = domMapName;
+      b.currentMapNameFor = b.currentMap;
+    }
 
     const p = data?.party;
     if (p && p.code) {
@@ -8107,6 +8116,159 @@
     return true;
   }
 
+  function findWorldTravelGoBtn(destSel) {
+    let cur = destSel.parentElement;
+    for (let d = 0; d < 6 && cur && cur !== document.body; d++) {
+      if (cur.tagName === 'DETAILS' && /挑戰首領/.test(norm(cur.textContent || ''))) return null;
+      const btn = Array.from(cur.querySelectorAll('button, [role="button"]')).find(el => {
+        if (inPanel(el) || !isVisible(el)) return false;
+        const det = el.closest('details');
+        if (det && /挑戰首領/.test(norm(det.querySelector('summary')?.textContent || ''))) return false;
+        return norm(el.textContent) === '前往';
+      });
+      if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') return btn;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function matchDestOption(destSel, targetMapId, targetMapName) {
+    const opts = Array.from(destSel.options || []);
+    const byId = opts.find(o => String(o.value || '').trim() === targetMapId);
+    if (byId) return byId;
+    const want = norm(targetMapName);
+    if (want) {
+      return opts.find(o => norm(o.textContent) === want) || null;
+    }
+    return null;
+  }
+
+  async function travelToMapByUi(targetMapId, targetMapName = '') {
+    if (!targetMapId) return { ok: false, reason: '無原地圖 ID' };
+    state.boss.phaseText = `正在返回出發原地圖：${targetMapName || targetMapId}…`;
+    renderBossDash();
+    await ensureTopNavPage('地圖', isOnMapPage, 6000);
+
+    // 1. 優先嘗試城鎮／快捷按鈕 [data-world-map]
+    const quickBtn = Array.from(document.querySelectorAll(`[data-world-map="${targetMapId}"]`))
+      .find(el => !inPanel(el) && isVisible(el) && !el.disabled);
+    if (quickBtn) {
+      bossClickSafe(quickBtn);
+      await bossSleep(500);
+      const cf = await bossWait(() => findClickableByText(t => /^(確認前往|確定前往|確認移動|確定移動|確認|確定)$/.test(t)), 900, 200);
+      if (cf) {
+        const dlgTxt = norm(cf.closest('[role="dialog"], dialog')?.textContent || '');
+        if (/商城點數|點數/.test(dlgTxt)) {
+          return { ok: false, reason: '偵測到需花費點數確認，已中止自動傳送' };
+        }
+        bossClickSafe(cf);
+      }
+      await bossSleep(900);
+      const s = await fetchBossSync().catch(() => null);
+      if (s?.character?.map === targetMapId) return { ok: true, via: 'quick' };
+    }
+
+    // 2. 改走世界地圖選單：#worldGroup -> #worldRegion -> #worldDestination + 前往
+    const gSel = document.getElementById('worldGroup');
+    const rSel = document.getElementById('worldRegion');
+    const dSel = document.getElementById('worldDestination');
+    if (!dSel) return { ok: false, reason: '找不到 #worldDestination 選單' };
+
+    const selectAndGo = async () => {
+      const goBtn = findWorldTravelGoBtn(dSel);
+      if (!goBtn) return { ok: false, reason: '找不到世界地圖旁的「前往」按鈕' };
+      bossClickSafe(goBtn);
+      await bossSleep(500);
+      const cf = await bossWait(() => findClickableByText(t => /^(確認前往|確定前往|確認移動|確定移動|確認|確定)$/.test(t)), 1000, 200);
+      if (cf) {
+        const dlgTxt = norm(cf.closest('[role="dialog"], dialog')?.textContent || '');
+        if (/商城點數|點數/.test(dlgTxt)) {
+          return { ok: false, reason: '偵測到需花費點數確認，已中止自動傳送' };
+        }
+        bossClickSafe(cf);
+        await bossSleep(500);
+      }
+      const t0 = Date.now();
+      while (Date.now() - t0 < 5000) {
+        if (state.boss.stop) return { ok: false, reason: '使用者停止' };
+        const s = await fetchBossSync().catch(() => null);
+        if (s?.character?.map === targetMapId) return { ok: true, via: 'worldSelect' };
+        await bossSleep(500);
+      }
+      return { ok: false, reason: `點擊前往後尚未確認抵達 ${targetMapId}` };
+    };
+
+    const cached = state.boss.mapRouteCache?.[targetMapId];
+    if (cached && gSel && rSel) {
+      gSel.value = cached.g;
+      gSel.dispatchEvent(new Event('change', { bubbles: true }));
+      await bossSleep(150);
+      rSel.value = cached.r;
+      rSel.dispatchEvent(new Event('change', { bubbles: true }));
+      await bossSleep(150);
+    }
+
+    let opt = matchDestOption(dSel, targetMapId, targetMapName);
+    if (opt) {
+      dSel.value = opt.value;
+      dSel.dispatchEvent(new Event('input', { bubbles: true }));
+      dSel.dispatchEvent(new Event('change', { bubbles: true }));
+      await bossSleep(180);
+      return selectAndGo();
+    }
+
+    const gOpts = gSel ? Array.from(gSel.options || []) : [];
+    for (const go of gOpts) {
+      if (state.boss.stop) return { ok: false, reason: '使用者停止' };
+      gSel.value = go.value;
+      gSel.dispatchEvent(new Event('input', { bubbles: true }));
+      gSel.dispatchEvent(new Event('change', { bubbles: true }));
+      await bossSleep(160);
+      const rOpts = rSel ? Array.from(rSel.options || []) : [{ value: '' }];
+      for (const ro of (rOpts.length ? rOpts : [{ value: '' }])) {
+        if (state.boss.stop) return { ok: false, reason: '使用者停止' };
+        if (rSel && ro.value !== '') {
+          rSel.value = ro.value;
+          rSel.dispatchEvent(new Event('input', { bubbles: true }));
+          rSel.dispatchEvent(new Event('change', { bubbles: true }));
+          await bossSleep(150);
+        }
+        opt = matchDestOption(dSel, targetMapId, targetMapName);
+        if (opt) {
+          state.boss.mapRouteCache[targetMapId] = { g: go.value, r: ro.value, d: opt.value };
+          dSel.value = opt.value;
+          dSel.dispatchEvent(new Event('input', { bubbles: true }));
+          dSel.dispatchEvent(new Event('change', { bubbles: true }));
+          await bossSleep(180);
+          return selectAndGo();
+        }
+      }
+    }
+
+    const samples = Array.from(dSel.options || []).slice(0, 6).map(o => `${o.value}=${norm(o.textContent)}`).join('、');
+    addLog(`[巡邏打王] 地圖選單找不到原地圖（id=${targetMapId}，name=${targetMapName || '無'}；選單樣本：${samples || '無'}）。`);
+    return { ok: false, reason: '地圖選單找不到對應原地圖' };
+  }
+
+  async function resumeAfkOnMainScreen() {
+    if (!settings.boss.resumeAfk) return;
+    state.boss.phaseText = '正在切回主畫面恢復掛機…';
+    renderBossDash();
+    if (!document.getElementById('start') || !isVisible(document.getElementById('start'))) {
+      const homeNav = findTopNavBtn('主控台');
+      if (homeNav) {
+        try { bossClickSafe(homeNav); } catch (_) { /* ignore */ }
+        await bossWait(() => document.getElementById('start') && isVisible(document.getElementById('start')), 4500, 220);
+      }
+    }
+    const sBtn = document.getElementById('start');
+    if (sBtn && isVisible(sBtn) && norm(sBtn.textContent).includes('開始掛機')) {
+      bossClickSafe(sBtn);
+      await bossSleep(350);
+      addLog('[巡邏打王] 已自動按下「開始掛機」。');
+    }
+  }
+
   async function enterAndFightOneBoss(boss) {
     const b = state.boss;
     const startTs = Date.now();
@@ -8140,6 +8302,9 @@
 
     // 3. 讀取開打前基線數據（不使用地圖頁的隱藏戰鬥紀錄！）
     const beforeSync = await fetchBossSync().catch(() => null);
+    if (beforeSync?.party?.code) {
+      return { status: 'abort_party', reason: '偵測目前仍在組隊內，為避免影響隊伍已中止進入首領地圖', elapsedSec: 0 };
+    }
     const beforeCh = beforeSync?.character?.bossChallenges?.[boss.mob] || {};
     const clearsBefore = Number(beforeCh.clears ?? boss.clears ?? 0);
     const completedBefore = Number(beforeCh.completedAt ?? boss.completedAt ?? 0);
@@ -8548,23 +8713,7 @@
         }
       }
 
-      if (settings.boss.resumeAfk) {
-        b.phaseText = '正在切回主畫面恢復掛機…';
-        renderBossDash();
-        if (!document.getElementById('start') || !isVisible(document.getElementById('start'))) {
-          const homeNav = findTopNavBtn('主控台');
-          if (homeNav) {
-            try { bossClickSafe(homeNav); } catch (_) { /* ignore */ }
-            await bossWait(() => document.getElementById('start') && isVisible(document.getElementById('start')), 4500, 220);
-          }
-        }
-        const sBtn = document.getElementById('start');
-        if (sBtn && isVisible(sBtn) && norm(sBtn.textContent).includes('開始掛機')) {
-          bossClickSafe(sBtn);
-          await bossSleep(350);
-          addLog('[巡邏打王] 已自動按下「開始掛機」。');
-        }
-      }
+      await resumeAfkOnMainScreen();
 
       b.phaseText = '已完成回原隊並恢復掛機';
       return { ok: true };
@@ -8631,28 +8780,36 @@
       const allBosses = b.bossList || [];
       if (!allBosses.length) throw new Error('未能讀到 Boss 重生清單');
 
+      const bossMapIds = new Set(allBosses.map(x => x.map).filter(Boolean));
+      const startMapId = String(syncData?.character?.map || b.currentMap || '');
+      const inBossMapAtStart = !!(document.querySelector('button[data-action*="escapeBoss"]') || findButton('離開首領地圖') || bossMapIds.has(startMapId));
+      const soloOriginMap = inBossMapAtStart ? '' : startMapId;
+      const soloOriginMapName = inBossMapAtStart
+        ? ''
+        : (readCurrentMapNameFromDom() || (b.currentMapNameFor === soloOriginMap ? b.currentMapName : ''));
+
       const selectedSet = new Set(cfg.selectedMobs || []);
       const targets = allBosses.filter(x => selectedSet.has(x.mob));
       if (!targets.length) throw new Error('請先勾選至少 1 隻目標 Boss');
 
-      const leaveMode = cfg.leaveMode || (cfg.leavePartyBefore ? 'always' : 'never');
-      // 退隊前先依「個人冷卻」篩選，避免因為隊友冷卻就白白退隊
-      const eligible = targets.filter(x => (b.inParty && leaveMode !== 'never') ? x.myReady : (x.myReady && x.partyReady));
+      // 退隊前先依「個人冷卻」篩選，避免無王可打時白白退隊
+      const eligible = targets.filter(x => x.myReady);
       if (!eligible.length) {
-        const msg = `勾選的 ${targets.length} 隻 Boss 目前皆在冷卻中，暫不退隊。`;
+        const msg = `勾選的 ${targets.length} 隻 Boss 目前皆在個人冷卻中，暫不動作。`;
         b.phaseText = msg;
         addLog(`[巡邏打王] ${msg}`);
         setStatus(msg);
         return { killedCount: 0, skippedCount: targets.length, leftParty: false, died: false };
       }
 
-      addLog(`[巡邏打王] 開始巡邏（退隊策略：${leaveMode === 'always' ? '一律先記碼退隊' : leaveMode === 'smart' ? '偵測隊冷才退隊' : '不退隊'}）：預計挑戰 ${eligible.map(x => x.name).join('、')}（共 ${eligible.length} 隻）。`);
+      addLog(`[巡邏打王] 開始巡邏（${b.inParty ? '組隊中・一律先記碼退隊再打王' : `單人模式${soloOriginMap ? `・出發地圖 ${soloOriginMapName || soloOriginMap}` : ''}`}）：預計挑戰 ${eligible.map(x => x.name).join('、')}（共 ${eligible.length} 隻）。`);
 
-      const anyPartyBlockedInSync = eligible.some(x => !x.partyReady);
-      if (b.inParty && (leaveMode === 'always' || (leaveMode === 'smart' && anyPartyBlockedInSync))) {
-        addLog(`[巡邏打王] 執行退隊原因：${leaveMode === 'always' ? '設定為「一律先記碼退隊單刷」' : '偵測到目標首領處於隊伍冷卻中'}。`);
+      if (b.inParty) {
         leftPartyThisRound = await leavePartyAndSaveCode(syncData);
-        await fetchBossSync().catch(() => null);
+        const postLeaveSync = await fetchBossSync().catch(() => null);
+        if (!leftPartyThisRound || postLeaveSync?.party?.code || b.inParty) {
+          throw new Error('未能確認完全退出原隊伍，為避免影響隊伍已中止巡邏');
+        }
       }
 
       for (let i = 0; i < eligible.length; i++) {
@@ -8671,12 +8828,9 @@
         const res = await enterAndFightOneBoss(freshBoss);
         lastBossMapId = freshBoss.map;
 
-        if (res.status === 'party_blocked' && b.inParty && leaveMode === 'smart' && !leftPartyThisRound) {
-          addLog(`[巡邏打王] 偵測到隊伍冷卻阻擋（${res.reason}），自動切換為記碼退隊並重試 ${freshBoss.name}…`);
-          leftPartyThisRound = await leavePartyAndSaveCode(await fetchBossSync().catch(() => syncData));
-          await fetchBossSync().catch(() => null);
-          i--;
-          continue;
+        if (res.status === 'abort_party') {
+          addLog(`[巡邏打王] 🛡️ ${res.reason}`);
+          break;
         }
         if (res.status === 'party_blocked') {
           skippedCount++;
@@ -8712,12 +8866,31 @@
       await leaveBossMapIfInside(lastBossMapId).catch(() => {});
 
       let rejoinOk = null;
+      let soloReturnOk = null;
       if (leftPartyThisRound && cfg.rejoinAfterPatrol && (!b.stop || diedFlag)) {
         const rj = await rejoinSavedParty({ silent: false });
         rejoinOk = rj.ok;
+      } else if (!leftPartyThisRound && !b.inParty && (!b.stop || diedFlag)) {
+        if (cfg.soloReturnOriginMap && soloOriginMap) {
+          const afterExitSync = await fetchBossSync().catch(() => null);
+          const curMapId = String(afterExitSync?.character?.map || b.currentMap || '');
+          if (curMapId && curMapId !== soloOriginMap) {
+            addLog(`[巡邏打王] 離開首領地圖後位於 ${curMapId}，自動切回出發原地圖「${soloOriginMapName || soloOriginMap}」…`);
+            const tr = await travelToMapByUi(soloOriginMap, soloOriginMapName).catch(err => ({ ok: false, reason: err?.message || String(err) }));
+            soloReturnOk = tr.ok;
+            if (tr.ok) {
+              addLog(`[巡邏打王] 已透過地圖選單返回原地圖「${soloOriginMapName || soloOriginMap}」（${tr.via}）。`);
+            } else {
+              addLog(`[巡邏打王] 提醒：無法自動返回原地圖「${soloOriginMapName || soloOriginMap}」（${tr.reason}）。`);
+            }
+          } else {
+            soloReturnOk = true;
+          }
+        }
+        await resumeAfkOnMainScreen();
       }
 
-      const summary = `本輪完成：擊殺 ${killedCount} 隻｜略過/逾時 ${skippedCount} 隻${rejoinOk === true ? '｜已回原隊' : rejoinOk === false ? '｜回隊失敗(已留碼)' : ''}`;
+      const summary = `本輪完成：擊殺 ${killedCount} 隻｜略過/逾時 ${skippedCount} 隻${rejoinOk === true ? '｜已回原隊' : rejoinOk === false ? '｜回隊失敗(已留碼)' : soloReturnOk === true ? '｜已回原圖' : soloReturnOk === false ? '｜回原圖失敗' : ''}`;
       b.phaseText = summary;
       setStatus(summary, 1, 1);
       addLog(`[巡邏打王] ${summary}`);
@@ -8880,12 +9053,8 @@
         ${cfg.settingsOpen ? `
           <div style="margin-top:8px">
             <div class="hub-setting-row">
-              <span>退隊策略（保護組隊）</span>
-              <select class="hub-select" data-boss-sel="leaveMode">
-                <option value="always" ${(cfg.leaveMode || (cfg.leavePartyBefore ? 'always' : 'never')) === 'always' ? 'selected' : ''}>一律先記碼退隊單刷</option>
-                <option value="smart" ${cfg.leaveMode === 'smart' ? 'selected' : ''}>偵測隊冷阻擋才退</option>
-                <option value="never" ${(cfg.leaveMode || (cfg.leavePartyBefore ? 'always' : 'never')) === 'never' ? 'selected' : ''}>不退隊（維持組隊）</option>
-              </select>
+              <span>組隊保護規則</span>
+              <span class="hub-tag exact">一律先記碼退隊再打王</span>
             </div>
             <div class="hub-setting-row">
               <span>允許「隊長」自動退隊</span>
@@ -8902,6 +9071,10 @@
                 <option value="origin" ${retMode === 'origin' ? 'selected' : ''}>出發前原地圖</option>
                 <option value="off" ${retMode === 'off' ? 'selected' : ''}>不自動換圖</option>
               </select>
+            </div>
+            <div class="hub-setting-row">
+              <span>單人打完自動回原地圖</span>
+              <button type="button" class="hub-btn-sm ${cfg.soloReturnOriginMap ? 'active' : ''}" data-boss-tgl="soloReturnOriginMap">${cfg.soloReturnOriginMap ? '開啟' : '關閉'}</button>
             </div>
             <div class="hub-setting-row">
               <span>回圖後自動按「開始掛機」</span>
@@ -8938,7 +9111,7 @@
             </div>
           </div>
         ` : `<div style="font-size:10.5px;color:var(--muted);margin-top:4px">
-          ${(cfg.leaveMode || (cfg.leavePartyBefore ? 'always' : 'never')) === 'always' ? '一律退隊單刷' : cfg.leaveMode === 'smart' ? '隊冷才退隊' : '維持原隊'}・${cfg.rejoinAfterPatrol ? '自動回隊' : '不自動回隊'}・${retMode === 'majority' ? '最多隊友圖' : retMode === 'origin' ? '回原圖' : '不換圖'}・${cfg.patrolMode === 'loop' ? `每${cfg.loopIntervalMin}分定時` : '單輪巡邏'}・上限${cfg.fightTimeoutSec}s
+          一律退隊單刷・${cfg.rejoinAfterPatrol ? '自動回隊' : '不自動回隊'}・${retMode === 'majority' ? '最多隊友圖' : retMode === 'origin' ? '回原圖' : '不換圖'}・${cfg.soloReturnOriginMap ? '單人回原圖' : '單人不換圖'}・${cfg.patrolMode === 'loop' ? `每${cfg.loopIntervalMin}分定時` : '單輪巡邏'}・上限${cfg.fightTimeoutSec}s
         </div>`}
       </div>
 
@@ -9450,6 +9623,8 @@
           throw new Error('偵測到 CSP 阻擋本機快取執行，且未設定 jsDelivr / GitHub Pages 第二路徑網址');
         }
         meta.mode = 'script';
+        meta.justUpdatedTo = downloadedVer;
+        meta.justUpdatedAt = Date.now();
         meta.lastError = 'CSP 阻擋 new Function，自動改走第二路徑';
         bootWriteMeta(meta);
         try { localStorage.removeItem(UPDATE_CACHE_KEY); } catch (_) { /* ignore */ }
@@ -9460,15 +9635,23 @@
         return;
       }
 
-      // 正常寫入本機快取（Path 1）；若 localStorage 爆空間，同樣自動改走第二路徑！
+      // 正常寫入本機快取（Path 1）；寫入後立即讀回核對長度，異常或空間不足自動改走第二路徑！
       try {
-        localStorage.setItem(UPDATE_CACHE_KEY, downloadedCode);
+        const cleanCode = String(downloadedCode || '').replace(/^﻿/, '');
+        localStorage.setItem(UPDATE_CACHE_KEY, cleanCode);
+        const verifyRead = localStorage.getItem(UPDATE_CACHE_KEY) || '';
+        if (verifyRead.length !== cleanCode.length || bootParseVer(verifyRead) !== downloadedVer) {
+          try { localStorage.removeItem(UPDATE_CACHE_KEY); } catch (_) { /* ignore */ }
+          throw new Error(`快取讀回驗證不符（寫入 ${cleanCode.length}，讀回 ${verifyRead.length}）`);
+        }
         meta.mode = 'cache';
         meta.lastError = '';
+        meta.justUpdatedTo = downloadedVer;
+        meta.justUpdatedAt = Date.now();
         bootWriteMeta(meta);
-        addLog(`已從 ${usedLabel} 下載並驗證 v${downloadedVer}（寫入本機快取成功），即將重新整理…`);
+        addLog(`已從 ${usedLabel} 下載並驗證 v${downloadedVer}（快取讀回確認完成），即將重新整理…`);
         setStatus(`已更新至 v${downloadedVer}，重新整理中…`);
-        await sleep(500);
+        await sleep(350);
         window.location.reload();
         return;
       } catch (storageErr) {
@@ -13498,37 +13681,65 @@
   }
 
   /* ==========================================================================
-   * 11. 啟動與 SPA 自動補掛
+   * 11. 啟動與 SPA 自動補掛（強化更新重整後第一時間必現身）
    * ========================================================================== */
+  let bootDone = false;
+  let remountTimer = null;
+
   function boot() {
-    if (!document.body) return;
-    loadExHistory();
-    loadBossStorage();
-    buildUI();
-    showPage(
-      settings.activeModule === 'exchange' ? (settings.exPage || 'ex_dash')
-      : settings.activeModule === 'boss' ? (settings.bossPage || 'boss_dash')
-      : 'scan'
-    );
+    if (!document.body) return false;
+    if (bootDone && document.getElementById(ROOT_ID)) {
+      window.__szgMarketHubMounted = true;
+      return true;
+    }
+    bootDone = true;
+
+    try { loadExHistory(); } catch (_) { /* ignore */ }
+    try { loadBossStorage(); } catch (_) { /* ignore */ }
+
+    try {
+      buildUI();
+      showPage(
+        settings.activeModule === 'exchange' ? (settings.exPage || 'ex_dash')
+        : settings.activeModule === 'boss' ? (settings.bossPage || 'boss_dash')
+        : 'scan'
+      );
+      window.__szgMarketHubMounted = !!document.getElementById(ROOT_ID);
+    } catch (err) {
+      bootDone = false;
+      try { console.error('[SZG Helper] buildUI 異常：', err); } catch (_) { /* ignore */ }
+      return false;
+    }
+
     if (settings.activeModule === 'boss') {
       setTimeout(() => refreshBossStatus(true), 800);
     }
-    startExQuoteTicker();
-    restoreSession();
+    try { startExQuoteTicker(); } catch (_) { /* ignore */ }
+    try { restoreSession(); } catch (_) { /* ignore */ }
+
     // 更新啟動熔斷計數歸零：代表此版本已順利掛載 UI
     try {
       const m = bootReadMeta();
+      let dirty = false;
       if (m.bootFailCount || m.scriptFailCount) {
         m.bootFailCount = 0;
         m.scriptFailCount = 0;
         m.failedVersion = '';
-        bootWriteMeta(m);
+        dirty = true;
       }
+      if (m.justUpdatedTo && bootCmpVer(VERSION, m.justUpdatedTo) >= 0) {
+        addLog(`已完成更新並啟動 v${VERSION}（來源：${activeSourceLabel()}）。`);
+        m.justUpdatedTo = '';
+        m.justUpdatedAt = 0;
+        dirty = true;
+      }
+      if (dirty) bootWriteMeta(m);
     } catch (_) { /* ignore */ }
+
     if (window.__szgHubRuntime?.fallbackReason) {
       addLog(`自動更新備援提示：${window.__szgHubRuntime.fallbackReason}`);
     }
-    syncUpdaterConfigToMeta();
+    try { syncUpdaterConfigToMeta(); } catch (_) { /* ignore */ }
     if (settings.updater.autoCheck) {
       setTimeout(() => checkForUpdates({ silent: true }), 2200);
     }
@@ -13542,23 +13753,42 @@
     if (settings.activeModule === 'exchange' && !settings.minimized) {
       setTimeout(() => maybeAutoEnterExchange('boot', { waitForNavMs: 8000, ignoreCooldown: true }), 400);
     }
-    setInterval(() => {
-      if (!document.getElementById(ROOT_ID) && document.body) {
-        buildUI();
-        showPage(
-          settings.activeModule === 'exchange' ? (settings.exPage || 'ex_dash')
-          : settings.activeModule === 'boss' ? (settings.bossPage || 'boss_dash')
-          : (PAGE_ORDER.includes(state.page) ? state.page : 'scan')
-        );
+    if (!remountTimer) {
+      remountTimer = setInterval(() => {
+        if (!document.getElementById(ROOT_ID) && document.body) {
+          try {
+            buildUI();
+            showPage(
+              settings.activeModule === 'exchange' ? (settings.exPage || 'ex_dash')
+              : settings.activeModule === 'boss' ? (settings.bossPage || 'boss_dash')
+              : (PAGE_ORDER.includes(state.page) ? state.page : 'scan')
+            );
+            window.__szgMarketHubMounted = !!document.getElementById(ROOT_ID);
+          } catch (_) { /* ignore */ }
+        }
+      }, 2000);
+    }
+    return true;
+  }
+
+  function ensureBootMounted() {
+    if (boot()) return;
+    const startWait = Date.now();
+    const retry = () => {
+      if (boot()) return;
+      if (Date.now() - startWait < 20000) {
+        setTimeout(retry, 150);
       }
-    }, 2000);
+    };
+    setTimeout(retry, 80);
   }
 
     if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', boot);
-    } else {
-      boot();
+      document.addEventListener('DOMContentLoaded', ensureBootMounted, { once: true });
     }
+    window.addEventListener('load', ensureBootMounted, { once: true });
+    window.addEventListener('pageshow', ensureBootMounted);
+    ensureBootMounted();
   }
 
   // ---- 引導派發：判斷由基底檔直接啟動、從 localStorage 快取熱切換，或走 jsDelivr／GitHub Pages ----
@@ -13610,7 +13840,29 @@
       try {
         const fn = new Function(cachedCode);
         fn();
-        if (window.__szgMarketHubLoaded) return;
+        if (window.__szgMarketHubLoaded) {
+          // UI 掛載看門狗：若快取版已宣告載入但在 body 出現後 4.5 秒仍未掛出小幫手，自動改用內建版強制掛載
+          const wdStart = Date.now();
+          (function watchMount() {
+            if (document.getElementById('szg-hub-root') || window.__szgMarketHubMounted) return;
+            if (!document.body && Date.now() - wdStart < 10000) {
+              setTimeout(watchMount, 200);
+              return;
+            }
+            if (Date.now() - wdStart < 4500) {
+              setTimeout(watchMount, 250);
+              return;
+            }
+            if (!document.getElementById('szg-hub-root') && !window.__szgMarketHubMounted) {
+              rt.delegated = false;
+              rt.activeSource = 'local';
+              rt.activeVersion = FILE_VERSION;
+              rt.fallbackReason = `快取 v${cachedVer} 逾時未掛載介面，已自動切換內建 v${FILE_VERSION}`;
+              __szgMainApp(true);
+            }
+          })();
+          return;
+        }
         throw new Error('快取腳本未完成初始化');
       } catch (err) {
         rt.delegated = false;
