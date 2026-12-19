@@ -1,6 +1,6 @@
 {
-  "version": "3.0.0",
-  "note": "三大模組穩定版（比價上架＋交易所量化/AI/賭狗＋巡邏打王與自動換技能）：強化消耗品小量脫手單多筆同價偵測、無NPC價裝備補齊三低與急售標示、CSV 同步匯出次低/三低與備註、切入巡邏打王自動覆核角色",
+  "version": "3.0.1",
+  "note": "比價結果新增攤位剩餘格數 (x/50) 即時檢查與防爆勾選：自動同步剩餘格數、顯示還可勾幾格、勾選/改數量/自動勾滿/上架前皆防超額",
   "url": "https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js",
   "cdnUrl": "https://cdn.jsdelivr.net/gh/lilchickennn/SZG_Assistant@main/szg-helper.user.js",
   "pagesUrl": "https://lilchickennn.github.io/SZG_Assistant/szg-helper.user.js"

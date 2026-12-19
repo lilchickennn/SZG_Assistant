@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         上漲谷 小幫手
 // @namespace    local.szg08.market-hub
-// @version      3.0.0
-// @description  v3.0.0 三大模組穩定里程碑（自由市場比價上架＋交易所量化/AI/賭狗專區＋巡邏打王與換技能＋GitHub雙路徑自動更新）：強化消耗品小量脫手單偵測（無視同價小單堆積）、補齊無NPC價裝備之三低與急售標示、CSV 同步匯出次低／第三低與略過小量備註、切入巡邏打王自動背景覆核角色與冷卻。
+// @version      3.0.1
+// @description  v3.0.1 比價系統新增攤位剩餘格數防爆檢查：自動同步攤位已上架格數 (x/50)，即時計算剩餘可上架格數與還可勾選格數，勾選／調整數量／全選／確認上架皆自動防呆避免超過 50 格上架失敗。
 // @match        https://play.szg08.com/game/*
 // @match        https://play.szg08.com/game*
 // @updateURL    https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js
@@ -19,7 +19,7 @@
   /* ==========================================================================
    * 0. 內建自動更新引導器（Self-Bootstrap：現況快取直載 ＋ jsDelivr／GitHub Pages 第二路徑）
    * ========================================================================== */
-  const FILE_VERSION = '3.0.0';
+  const FILE_VERSION = '3.0.1';
   const UPDATE_CACHE_KEY = 'szg_hub_cached_code_v1';
   const UPDATE_META_KEY = 'szg_hub_update_meta_v1';
   const DEFAULT_UPDATE_CONFIG = {
@@ -182,7 +182,7 @@
   /* ==========================================================================
    * 1. 常數與對照表（v1.1 對齊自由市場篩選選單與背包顯示名稱）
    * ========================================================================== */
-  const VERSION = '3.0.0';
+  const VERSION = '3.0.1';
   const ROOT_ID = 'szg-hub-root';
   const SETTINGS_KEY = 'szg_hub_settings_v1';
   const SESSION_KEY = 'szg_hub_session_v1';
@@ -654,6 +654,7 @@
     results: [],
     listSel: {},
     stall: null,
+    stallLoading: false,
     catalogCache: null,
     marketPageBase: 0,
     compareProgress: null,
@@ -2382,6 +2383,7 @@
           throw new Error(`/api/game HTTP ${res.status}${text ? `：${text.slice(0, 160)}` : ''}`);
         }
         const data = await res.json();
+        if (data?.market?.mine) state.stall = data.market.mine;
         const products = data?.market?.products;
         if (!Array.isArray(products)) throw new Error('市場回應缺少 products');
         pagesScanned++;
@@ -2815,6 +2817,25 @@
     return state.results.filter(r => state.listSel[listRowKey(r)]?.on);
   }
 
+  function getStallSlotStats() {
+    const mine = state.stall;
+    if (!mine) return { known: false, used: 0, max: 50, free: 50 };
+    const used = Number(mine.count ?? (Array.isArray(mine.listings) ? mine.listings.length : 0)) || 0;
+    const max = Number(mine.maxSlots || mine.capacity || 50) || 50;
+    return { known: true, used, max, free: Math.max(0, max - used) };
+  }
+
+  function rowSlotsCost(row, qtyOverride = null) {
+    if (!row) return 0;
+    if (row.category === 'consumable') return 1;
+    const q = qtyOverride != null ? qtyOverride : listSelOf(row).qty;
+    return Math.max(1, Number(q) || 1);
+  }
+
+  function selectedListSlots() {
+    return selectedListRows().reduce((sum, r) => sum + rowSlotsCost(r), 0);
+  }
+
   function resultsToCsv() {
     const rows = [[
       '分類', '品名', '背包數量', '比對屬性', '我的素質', '可升級次數',
@@ -2929,9 +2950,22 @@
       const undercutHint = settings.autoUndercutOne && !sel.custom && (sel.pct || 0) === 0 && r.listing ? '（已自動 -1）' : '';
       return `• ${r.name} ×${sel.qty}  ｜單價 ${formatNumber(sel.price)} 楓幣${undercutHint}`;
     });
-    const totalSlots = rows.reduce((sum, r) => sum + (r.category === 'consumable' ? 1 : listSelOf(r).qty), 0);
+    const totalSlots = rows.reduce((sum, r) => sum + rowSlotsCost(r), 0);
+    const stallInfo = getStallSlotStats();
+    if (stallInfo.known && totalSlots > stallInfo.free) {
+      window.alert(
+        `攤位剩餘格數不足，無法上架！\n\n` +
+        `• 目前攤位：${stallInfo.used} / ${stallInfo.max} 格（剩餘 ${stallInfo.free} 格）\n` +
+        `• 本次勾選：共佔 ${totalSlots} 格（超出 ${totalSlots - stallInfo.free} 格）\n\n` +
+        `請先減少勾選項目或調低裝備上架數量後再試。`
+      );
+      return;
+    }
+    const slotHint = stallInfo.known
+      ? `共佔攤位 ${totalSlots} 格／剩餘 ${stallInfo.free} 格`
+      : `共佔攤位 ${totalSlots} 格`;
     const ok = window.confirm(
-      `確認上架以下物品？（共佔攤位 ${totalSlots} 格，成交扣 5% 手續費，預估稅後總實拿 ${formatNumber(totalNet)} 楓幣）\n\n${lines.join('\n')}`
+      `確認上架以下物品？（${slotHint}，成交扣 5% 手續費，預估稅後總實拿 ${formatNumber(totalNet)} 楓幣）\n\n${lines.join('\n')}`
     );
     if (ok) doList(rows);
   }
@@ -3031,9 +3065,15 @@
     }
   }
 
-  async function refreshStall() {
-    setStatus('正在讀取我的攤位…');
+  async function refreshStall(silent = false) {
+    if (state.stallLoading) return state.stall;
+    state.stallLoading = true;
+    if (!silent) setStatus('正在讀取我的攤位…');
     try {
+      if (!state.characterId) {
+        const cid = await resolveAccountCharacterId().catch(() => null);
+        if (cid) state.characterId = cid;
+      }
       const data = await postGame({
         type: 'sync',
         characterId: state.characterId,
@@ -3046,10 +3086,17 @@
       });
       state.stall = data?.market?.mine || null;
       renderStall();
-      setStatus(state.stall ? '攤位資料已更新' : '目前尚無攤位');
+      if (state.page === 'result') renderResults();
+      updateFooterUI();
+      if (!silent) setStatus(state.stall ? '攤位資料已更新' : '目前尚無攤位');
+      return state.stall;
     } catch (err) {
-      setStatus(`攤位讀取失敗：${err.message}`);
+      if (!silent) setStatus(`攤位讀取失敗：${err.message}`);
       addLog(`攤位讀取失敗：${err.message}`);
+      return null;
+    } finally {
+      state.stallLoading = false;
+      if (state.page === 'result') renderResults();
     }
   }
 
@@ -3382,6 +3429,7 @@
       saveSession();
       setStatus(`比價完成，共 ${state.results.length} 項結果`, 1, 1);
       addLog(`全部比價完成，共 ${state.results.length} 項結果。`);
+      if (!state.stall) refreshStall(true).catch(() => {});
       renderResults();
     } catch (err) {
       state.compareProgress = null;
@@ -11486,7 +11534,7 @@
       btn.innerHTML = `${PAGE_META[p].label}${badge}`;
       btn.addEventListener('click', () => {
         showPage(p);
-        if (p === 'stall' && !state.stall && !state.running) refreshStall();
+        if ((p === 'stall' || p === 'result') && !state.stall && !state.running) refreshStall(p === 'result');
       });
       dom.nav.appendChild(btn);
     });
@@ -11560,7 +11608,19 @@
       dom.mainBtn.textContent = `開始比價（${parts.join('＋')}）`;
     } else if (state.page === 'result' && state.pending) {
       const sel = selectedListRows().length;
-      dom.mainBtn.textContent = sel ? `確認上架勾選物品（${sel} 項）` : '返回重新掃描';
+      if (sel) {
+        const selSlots = selectedListSlots();
+        const st = getStallSlotStats();
+        if (st.known && selSlots > st.free) {
+          dom.mainBtn.textContent = `⚠️ 超過攤位上限（${selSlots} / 剩 ${st.free} 格）`;
+        } else if (st.known) {
+          dom.mainBtn.textContent = `確認上架（${sel} 項・${selSlots} / 剩 ${st.free} 格）`;
+        } else {
+          dom.mainBtn.textContent = `確認上架勾選物品（${sel} 項・${selSlots} 格）`;
+        }
+      } else {
+        dom.mainBtn.textContent = '返回重新掃描';
+      }
     } else if (state.page === 'stall') {
       dom.mainBtn.textContent = '重新整理我的攤位';
     } else {
@@ -12176,6 +12236,37 @@
       return;
     }
 
+    const stallInfo = getStallSlotStats();
+    const selSlots = selectedListSlots();
+    const remainAfterSel = stallInfo.free - selSlots;
+    const isOverSlots = stallInfo.known && selSlots > stallInfo.free;
+
+    const quotaCard = document.createElement('div');
+    quotaCard.className = 'hub-card';
+    quotaCard.style.cssText = `padding:9px 11px;margin-bottom:8px;${isOverSlots ? 'border-color:var(--danger);background:var(--danger-soft)' : ''}`;
+    quotaCard.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+        <div style="font-size:12px;line-height:1.5">
+          ${stallInfo.known
+            ? `<strong>攤位格數：${stallInfo.used} / ${stallInfo.max}</strong>（剩餘 <strong style="color:${stallInfo.free > 0 ? 'var(--accent)' : 'var(--danger)'}">${stallInfo.free}</strong> 格）`
+            : `<strong>攤位格數：尚未同步</strong>（上限 50 格）`
+          }
+          <div style="font-size:11px;color:${isOverSlots ? 'var(--danger)' : 'var(--muted)'};font-weight:${isOverSlots ? '700' : '400'}">
+            ${stallInfo.known
+              ? (isOverSlots
+                  ? `⚠️ 已勾選 ${selSlots} 格，超出上限 ${selSlots - stallInfo.free} 格，請減少勾選或數量！`
+                  : `本次已勾選 ${selSlots} 格｜還可再勾 <strong style="color:var(--accent)">${remainAfterSel}</strong> 格`)
+              : `本次已勾選 ${selSlots} 格（點擊右側同步目前攤位剩餘格數）`
+            }
+          </div>
+        </div>
+        <button type="button" class="hub-btn-sm" data-r-sync-stall ${state.stallLoading ? 'disabled' : ''}>${state.stallLoading ? '同步中…' : '同步攤位'}</button>
+      </div>
+    `;
+    quotaCard.querySelector('[data-r-sync-stall]')?.addEventListener('click', () => refreshStall(false));
+    el.appendChild(quotaCard);
+
+    const anyChecked = state.results.some(r => listSelOf(r).on);
     const allChecked = state.results.every(r => listSelOf(r).on);
     const bar = document.createElement('div');
     bar.className = 'hub-section-bar';
@@ -12185,17 +12276,54 @@
       <div style="display:flex;gap:6px">
         <button type="button" class="hub-btn-sm" data-r-csv="copy">複製CSV</button>
         <button type="button" class="hub-btn-sm" data-r-csv="dl">下載CSV</button>
-        <button type="button" class="hub-btn-sm ${allChecked ? 'active' : ''}" data-r-all>${allChecked ? '取消全選' : '全選上架'}</button>
+        <button type="button" class="hub-btn-sm ${anyChecked ? 'active' : ''}" data-r-all>${anyChecked ? '取消全選' : (stallInfo.known ? `自動勾滿(${stallInfo.free}格)` : '全選上架')}</button>
       </div>
     `;
     bar.querySelector('[data-r-csv="copy"]').addEventListener('click', copyCsv);
     bar.querySelector('[data-r-csv="dl"]').addEventListener('click', downloadCsv);
     bar.querySelector('[data-r-all]').addEventListener('click', () => {
-      state.results.forEach(r => {
+      if (anyChecked) {
+        state.results.forEach(r => { listSelOf(r).on = false; });
+        renderResults();
+        updateFooterUI();
+        return;
+      }
+      const st = getStallSlotStats();
+      if (st.known && st.free <= 0) {
+        window.alert(`攤位目前已滿（${st.used} / ${st.max} 格），沒有剩餘格數可勾選。`);
+        return;
+      }
+      let usedBySel = 0;
+      let hitCap = false;
+      sortResults(state.results).forEach(r => {
         const sel = listSelOf(r);
-        sel.on = !allChecked;
-        if (sel.on && (!sel.qty || sel.qty < 1)) sel.qty = listMaxQty(r);
+        if (!st.known) {
+          sel.on = true;
+          if (!sel.qty || sel.qty < 1) sel.qty = listMaxQty(r);
+          return;
+        }
+        const left = st.free - usedBySel;
+        if (left <= 0) {
+          sel.on = false;
+          hitCap = true;
+          return;
+        }
+        if (r.category === 'consumable') {
+          sel.on = true;
+          sel.qty = listMaxQty(r);
+          usedBySel += 1;
+        } else {
+          const want = listMaxQty(r);
+          const take = Math.min(want, left);
+          sel.on = true;
+          sel.qty = take;
+          usedBySel += take;
+          if (take < want) hitCap = true;
+        }
       });
+      if (hitCap && st.known) {
+        setStatus(`已依攤位剩餘 ${st.free} 格自動勾選 ${usedBySel} 格（達上限停止）`);
+      }
       renderResults();
       updateFooterUI();
     });
@@ -12229,8 +12357,30 @@
     checkBtn.textContent = '✓';
     checkBtn.title = '勾選加入批量上架';
     checkBtn.addEventListener('click', () => {
-      sel.on = !sel.on;
-      if (sel.on && (!sel.qty || sel.qty < 1)) sel.qty = listMaxQty(row);
+      if (!sel.on) {
+        const st = getStallSlotStats();
+        if (st.known) {
+          const remain = st.free - selectedListSlots();
+          if (remain <= 0) {
+            window.alert(`攤位剩餘格數已滿（目前 ${st.used}/${st.max}，本次已勾 ${selectedListSlots()} 格），請先取消其他項目再勾選。`);
+            return;
+          }
+          if (row.category === 'consumable') {
+            sel.qty = listMaxQty(row);
+          } else {
+            const want = (sel.qty && sel.qty >= 1) ? sel.qty : listMaxQty(row);
+            sel.qty = Math.min(want, remain);
+            if (sel.qty < want) {
+              setStatus(`攤位僅剩 ${remain} 格，已將「${row.name}」上架數自動調整為 ${sel.qty}`);
+            }
+          }
+        } else if (!sel.qty || sel.qty < 1) {
+          sel.qty = listMaxQty(row);
+        }
+        sel.on = true;
+      } else {
+        sel.on = false;
+      }
       renderResults();
       updateFooterUI();
     });
@@ -12398,18 +12548,31 @@
       };
       syncPriceUI();
 
+      const clampEquipSlotQty = nextVal => {
+        let v = Math.max(1, Math.min(maxQ, nextVal));
+        if (row.category !== 'consumable') {
+          const st = getStallSlotStats();
+          if (st.known) {
+            const otherSlots = selectedListSlots() - rowSlotsCost(row);
+            const maxAllowed = Math.max(1, st.free - otherSlots);
+            if (v > maxAllowed) {
+              v = maxAllowed;
+              setStatus(`受攤位剩餘格數限制，此項最多上架 ${maxAllowed} 件`);
+            }
+          }
+        }
+        return v;
+      };
       box.querySelectorAll('[data-q]').forEach(btn => {
         btn.addEventListener('click', () => {
-          sel.qty = Math.max(1, Math.min(maxQ, sel.qty + Number(btn.dataset.q)));
-          qInp.value = sel.qty;
-          syncPriceUI();
+          sel.qty = clampEquipSlotQty(sel.qty + Number(btn.dataset.q));
+          renderResults();
           updateFooterUI();
         });
       });
       qInp.addEventListener('change', () => {
-        sel.qty = Math.max(1, Math.min(maxQ, parseInt(qInp.value, 10) || 1));
-        qInp.value = sel.qty;
-        syncPriceUI();
+        sel.qty = clampEquipSlotQty(parseInt(qInp.value, 10) || 1);
+        renderResults();
         updateFooterUI();
       });
 
