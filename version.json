@@ -1,6 +1,6 @@
 {
-  "version": "2.2.0",
-  "note": "新增第三模組「巡邏打王」：自動記12碼隊伍碼並退隊→依個人冷卻巡邏打勾選Boss→自動回原隊、一鍵同圖與恢復掛機",
+  "version": "2.2.1",
+  "note": "修復巡邏打王擊殺誤判提早退圖（改以伺服器 clears/冷卻＋進圖時間戳複核）、強化隊伍冷卻偵測與新增退隊策略選項",
   "url": "https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js",
   "cdnUrl": "https://cdn.jsdelivr.net/gh/lilchickennn/SZG_Assistant@main/szg-helper.user.js",
   "pagesUrl": "https://lilchickennn.github.io/SZG_Assistant/szg-helper.user.js"
