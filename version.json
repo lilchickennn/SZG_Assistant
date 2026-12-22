@@ -1,6 +1,6 @@
 {
-  "version": "3.0.1",
-  "note": "比價結果新增攤位剩餘格數 (x/50) 即時檢查與防爆勾選：自動同步剩餘格數、顯示還可勾幾格、勾選/改數量/自動勾滿/上架前皆防超額",
+  "version": "3.0.2",
+  "note": "新增「知識王」模組（GAS 試算表中繼免 PAT 多人共用）：本機題庫→雲端試算表→Gemini Google聯網搜尋→Google搜尋保底四層查答案、選項高亮、答完自動抓正解並於5題結束自動上傳排隊合併",
   "url": "https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js",
   "cdnUrl": "https://cdn.jsdelivr.net/gh/lilchickennn/SZG_Assistant@main/szg-helper.user.js",
   "pagesUrl": "https://lilchickennn.github.io/SZG_Assistant/szg-helper.user.js"

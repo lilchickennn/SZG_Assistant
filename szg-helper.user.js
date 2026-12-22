@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         上漲谷 小幫手
 // @namespace    local.szg08.market-hub
-// @version      3.0.1
-// @description  v3.0.1 比價系統新增攤位剩餘格數防爆檢查：自動同步攤位已上架格數 (x/50)，即時計算剩餘可上架格數與還可勾選格數，勾選／調整數量／全選／確認上架皆自動防呆避免超過 50 格上架失敗。
+// @version      3.0.2
+// @description  v3.0.2 新增「知識王」第四模組（Google Apps Script 試算表中繼免 PAT 多人共用題庫）：支援四層查答案（本機題庫→雲端試算表→Gemini Google聯網搜尋→一鍵開Google搜尋保底）、遊戲選項高亮提示、答完自動偵測「✓ 正確答案」收錄並於五題結束自動上傳排隊合併，附題庫瀏覽／搜尋／JSON匯出匯入與連線測試。
 // @match        https://play.szg08.com/game/*
 // @match        https://play.szg08.com/game*
 // @updateURL    https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js
@@ -19,7 +19,7 @@
   /* ==========================================================================
    * 0. 內建自動更新引導器（Self-Bootstrap：現況快取直載 ＋ jsDelivr／GitHub Pages 第二路徑）
    * ========================================================================== */
-  const FILE_VERSION = '3.0.1';
+  const FILE_VERSION = '3.0.2';
   const UPDATE_CACHE_KEY = 'szg_hub_cached_code_v1';
   const UPDATE_META_KEY = 'szg_hub_update_meta_v1';
   const DEFAULT_UPDATE_CONFIG = {
@@ -182,7 +182,7 @@
   /* ==========================================================================
    * 1. 常數與對照表（v1.1 對齊自由市場篩選選單與背包顯示名稱）
    * ========================================================================== */
-  const VERSION = '3.0.1';
+  const VERSION = '3.0.2';
   const ROOT_ID = 'szg-hub-root';
   const SETTINGS_KEY = 'szg_hub_settings_v1';
   const SESSION_KEY = 'szg_hub_session_v1';
@@ -192,6 +192,14 @@
   const BOSS_META_KEY = 'szg_hub_boss_meta_v2';
   const BOSS_META_LEGACY_KEY = 'szg_hub_boss_meta_v1';
   const BOSS_HISTORY_KEY = 'szg_hub_boss_history_v1';
+  const DEFAULT_QUIZ_RELAY_URL = ''; // 選填：可在此預填 Google Apps Script 網頁應用程式網址（.../exec）
+  const QUIZ_LOCAL_BANK_KEY = 'szg_hub_quiz_local_v1';
+  const QUIZ_CLOUD_BANK_KEY = 'szg_hub_quiz_cloud_v1';
+  const QUIZ_PENDING_KEY = 'szg_hub_quiz_pending_v1';
+  const QUIZ_META_KEY = 'szg_hub_quiz_meta_v1';
+  const QUIZ_LOCAL_MAX = 2000;
+  const QUIZ_CLOUD_MAX = 3500;
+  const QUIZ_PENDING_MAX = 150;
 
   const PAGE_ORDER = ['scan', 'equipment', 'consumable', 'result', 'stall'];
   const PAGE_META = {
@@ -213,6 +221,11 @@
   const BOSS_PAGE_META = {
     boss_dash: { label: '巡邏' },
     boss_log: { label: '戰績' }
+  };
+  const QUIZ_PAGE_ORDER = ['quiz_live', 'quiz_bank'];
+  const QUIZ_PAGE_META = {
+    quiz_live: { label: '作答' },
+    quiz_bank: { label: '題庫' }
   };
   const BOSS_FORBIDDEN_RE = /提領|帶入|充幣|轉出|購買|販賣|販售|賣出|丟棄|刪除|分解|強化|衝卷|建立隊伍|踢出|解散|移交/;
   const EX_DEFAULT_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'];
@@ -419,9 +432,10 @@
     consumableOn: [],
     folded: {},
     staffMigrated: [],
-    activeModule: 'market',      // market | exchange | boss
+    activeModule: 'market',      // market | exchange | boss | quiz
     exPage: 'ex_dash',           // ex_dash | ex_analysis | ex_degen | ex_history
     bossPage: 'boss_dash',       // boss_dash | boss_log
+    quizPage: 'quiz_live',       // quiz_live | quiz_bank
     ex: {
       dryRun: true,              // 預設模擬演練，安全確認後再切實盤
       strategy: 'ma',            // price | ma | grid
@@ -490,6 +504,14 @@
       loopIntervalMin: 10,       // 常駐模式每 X 分鐘重新檢查一次
       settingsOpen: false        // 進階設定預設摺疊，維持手機版面俐落
     },
+    quiz: {
+      relayUrl: DEFAULT_QUIZ_RELAY_URL, // Google Apps Script 試算表中繼網址（https://script.google.com/macros/s/.../exec）
+      passcode: '',              // 選填寫入密碼（若 GAS 有設 SHARED_PASSCODE 才需填寫）
+      autoSyncOnEnter: true,     // 切入知識王或進知識王分頁時自動同步雲端題庫
+      autoUploadAfterRound: true,// 答完 5 題回到結算頁（或累積滿 5 題）自動上傳試算表
+      autoAiOnMiss: true,        // 題庫未命中且已有 Gemini API Key 時自動聯網搜尋
+      highlightOnGame: true      // 在遊戲選項按鈕上柔和框出推薦答案
+    },
     updater: {
       autoCheck: true,           // 開啟小幫手時（及每 30 分鐘）自動背景檢查更新
       autoApply: false,          // 發現新版時自動下載並重整（預設關閉：僅亮燈提醒）
@@ -530,10 +552,11 @@
       if (Array.isArray(saved.consumableOn)) base.consumableOn = saved.consumableOn;
       if (saved.folded && typeof saved.folded === 'object') base.folded = saved.folded;
       if (Array.isArray(saved.staffMigrated)) base.staffMigrated = saved.staffMigrated;
-      if (['market', 'exchange', 'boss'].includes(saved.activeModule)) base.activeModule = saved.activeModule;
+      if (['market', 'exchange', 'boss', 'quiz'].includes(saved.activeModule)) base.activeModule = saved.activeModule;
       if (saved.exPage === 'ex_strategy') base.exPage = 'ex_dash';
       else if (EX_PAGE_ORDER.includes(saved.exPage)) base.exPage = saved.exPage;
       if (BOSS_PAGE_ORDER.includes(saved.bossPage)) base.bossPage = saved.bossPage;
+      if (QUIZ_PAGE_ORDER.includes(saved.quizPage)) base.quizPage = saved.quizPage;
       if (saved.ex && typeof saved.ex === 'object') {
         const sx = saved.ex;
         if (typeof sx.dryRun === 'boolean') base.ex.dryRun = sx.dryRun;
@@ -624,6 +647,14 @@
           base.boss.skillByChar = cleanMap;
         }
       }
+      if (saved.quiz && typeof saved.quiz === 'object') {
+        const sq = saved.quiz;
+        if (typeof sq.relayUrl === 'string' && sq.relayUrl.trim()) base.quiz.relayUrl = sq.relayUrl.trim();
+        if (typeof sq.passcode === 'string') base.quiz.passcode = sq.passcode.trim();
+        ['autoSyncOnEnter', 'autoUploadAfterRound', 'autoAiOnMiss', 'highlightOnGame'].forEach(k => {
+          if (typeof sq[k] === 'boolean') base.quiz[k] = sq[k];
+        });
+      }
       if (saved.updater && typeof saved.updater === 'object') {
         const su = saved.updater;
         if (typeof su.autoCheck === 'boolean') base.updater.autoCheck = su.autoCheck;
@@ -699,6 +730,41 @@
       prevSkillForRestore: null, // { key, label, charKey }
       history: [],
       error: ''
+    },
+    quiz: {
+      localBank: {},          // { [normKey]: { q, a, t } }
+      cloudBank: {},          // { [normKey]: answerText }
+      pendingQueue: [],       // [{ key, q, a, t, src }]
+      meta: { cloudUpdatedAt: '', lastSyncAt: 0, lastUploadAt: 0, cloudCount: 0 },
+      syncing: false,
+      uploading: false,
+      testing: false,
+      aiLoading: false,
+      entering: false,
+      statusText: '',
+      error: '',
+      lastUploadResult: '',
+      onKnowledgePage: false,
+      inQuizRound: false,
+      roundProgress: '',
+      answeredOnScreen: false,
+      currentKey: '',
+      currentQuestion: '',
+      currentOptions: [],     // [{ idx, label, text, rawText, isCorrectMark, isWrongMark }]
+      currentAnswerInfo: null,// { source: 'local'|'cloud'|'ai', optionIdx, answerText, reason, confidence, sources: [] }
+      aiError: '',
+      lastQueriedKey: '',
+      capturedKeysThisSession: {},
+      roundWasActive: false,
+      autoUploadTimer: null,
+      observer: null,
+      pollTimer: null,
+      debounceTimer: null,
+      bankFilter: '',
+      bankSourceFilter: 'all', // all | pending | local | cloud
+      showPasscode: false,
+      showKeyPlain: false,
+      lastCloudEnterSyncAt: 0
     },
     updater: {
       checking: false,
@@ -857,7 +923,7 @@
 
   function recordProbeApi(method, pathname, reqMeta, data, shape) {
     try {
-      if (!pathname.startsWith('/api/') && !/party|team|map|boss|combat|battle|patrol|hunt|travel|move|field|zone|social|dungeon/i.test(pathname)) {
+      if (!pathname.startsWith('/api/') && !/party|team|map|boss|combat|battle|patrol|hunt|travel|move|field|zone|social|dungeon|knowledge|quiz/i.test(pathname)) {
         return;
       }
       const reqType = reqMeta?.reqType || '';
@@ -869,7 +935,7 @@
       const resInterestKeys = [];
       if (data && typeof data === 'object' && !Array.isArray(data)) {
         Object.keys(data).forEach(k => {
-          if (/boss|respawn|party|team|map|travel|move|combat|battle|patrol|hunt|field|zone|social|dungeon|invite|monster|enemy|enemies|hp|mp/i.test(k) && data[k] != null) {
+          if (/boss|respawn|party|team|map|travel|move|combat|battle|patrol|hunt|field|zone|social|dungeon|invite|monster|enemy|enemies|hp|mp|knowledge|quiz/i.test(k) && data[k] != null) {
             resInterestKeys.push(k);
           }
         });
@@ -881,7 +947,7 @@
           });
         }
       }
-      const isInteresting = !isSync || syncHasInterestingReq || resInterestKeys.some(k => !/^char\.(map|hp|mp)$/i.test(k) && /boss|respawn|party|team|social|combat|battle|patrol|hunt|invite|travel|dungeon/i.test(k));
+      const isInteresting = !isSync || syncHasInterestingReq || resInterestKeys.some(k => !/^char\.(map|hp|mp)$/i.test(k) && /boss|respawn|party|team|social|combat|battle|patrol|hunt|invite|travel|dungeon|knowledge|quiz/i.test(k));
       if (!isInteresting) return;
 
       const reqKeyStr = reqMeta?.reqKeys?.length ? reqMeta.reqKeys.slice(0, 12).join(',') : '';
@@ -9832,6 +9898,1392 @@
     });
   }
 
+
+  /* ==========================================================================
+   * 9.79 知識王引擎（本機題庫＋GAS 試算表中繼免 PAT 多人共用＋Gemini 聯網搜尋＋Google 保底）
+   * ========================================================================== */
+  function normQuizKey(s) {
+    return String(s || '')
+      .replace(/[\u3000\s]+/g, '')
+      .replace(/[，。！？、：；「」『』《》〈〉（）()【】\[\]"'“”‘’?!.,:;—–~～]/g, '')
+      .toLowerCase()
+      .trim();
+  }
+
+  function stripQuizBrackets(s) {
+    return normQuizKey(String(s || '').replace(/[《》〈〉「」『』]/g, ''));
+  }
+
+  function getQuizRelayUrl() {
+    const raw = String(settings.quiz?.relayUrl || DEFAULT_QUIZ_RELAY_URL || '').trim();
+    if (!raw) return '';
+    if (!/^https:\/\/script\.(google|googleusercontent)\.com\//i.test(raw)) return '';
+    return raw;
+  }
+
+  function ensureQuizHighlightStyle() {
+    if (document.getElementById('szg-quiz-style')) return;
+    const style = document.createElement('style');
+    style.id = 'szg-quiz-style';
+    style.textContent = `
+      .szg-quiz-rec-bank {
+        outline: 2.5px solid #16a34a !important;
+        outline-offset: -2px !important;
+        box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.22) !important;
+        position: relative !important;
+      }
+      .szg-quiz-rec-ai {
+        outline: 2.5px solid #d97706 !important;
+        outline-offset: -2px !important;
+        box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.22) !important;
+        position: relative !important;
+      }
+      .szg-quiz-badge {
+        display: inline-block;
+        margin-left: 8px;
+        padding: 1px 7px;
+        border-radius: 99px;
+        font-size: 11px;
+        font-weight: 800;
+        line-height: 1.5;
+        vertical-align: middle;
+        pointer-events: none;
+        letter-spacing: 0.02em;
+      }
+      .szg-quiz-badge.bank {
+        background: #16a34a;
+        color: #ffffff;
+      }
+      .szg-quiz-badge.ai {
+        background: #d97706;
+        color: #ffffff;
+      }
+    `;
+    try { (document.head || document.documentElement).appendChild(style); } catch (_) { /* ignore */ }
+  }
+
+  function loadQuizStorage() {
+    const qz = state.quiz;
+    try {
+      const loc = JSON.parse(localStorage.getItem(QUIZ_LOCAL_BANK_KEY) || '{}');
+      if (loc && typeof loc === 'object' && !Array.isArray(loc)) qz.localBank = loc;
+    } catch (_) { qz.localBank = {}; }
+    try {
+      const cld = JSON.parse(localStorage.getItem(QUIZ_CLOUD_BANK_KEY) || '{}');
+      if (cld && typeof cld === 'object' && !Array.isArray(cld)) qz.cloudBank = cld;
+    } catch (_) { qz.cloudBank = {}; }
+    try {
+      const pend = JSON.parse(localStorage.getItem(QUIZ_PENDING_KEY) || '[]');
+      if (Array.isArray(pend)) qz.pendingQueue = pend.slice(0, QUIZ_PENDING_MAX);
+    } catch (_) { qz.pendingQueue = []; }
+    try {
+      const m = JSON.parse(localStorage.getItem(QUIZ_META_KEY) || '{}');
+      if (m && typeof m === 'object') {
+        qz.meta = {
+          cloudUpdatedAt: String(m.cloudUpdatedAt || ''),
+          lastSyncAt: Number(m.lastSyncAt) || 0,
+          lastUploadAt: Number(m.lastUploadAt) || 0,
+          cloudCount: Number(m.cloudCount) || Object.keys(qz.cloudBank).length
+        };
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  function saveQuizLocalBank() {
+    const bank = state.quiz.localBank || {};
+    const keys = Object.keys(bank);
+    if (keys.length > QUIZ_LOCAL_MAX) {
+      keys.sort((a, b) => (Number(bank[a]?.t) || 0) - (Number(bank[b]?.t) || 0));
+      const drop = keys.length - QUIZ_LOCAL_MAX;
+      for (let i = 0; i < drop; i++) delete bank[keys[i]];
+    }
+    try {
+      localStorage.setItem(QUIZ_LOCAL_BANK_KEY, JSON.stringify(bank));
+    } catch (err) {
+      addLog(`[知識王] 本機題庫儲存失敗（空間可能不足）：${err?.message || err}`);
+    }
+  }
+
+  function saveQuizCloudBank() {
+    const bank = state.quiz.cloudBank || {};
+    const keys = Object.keys(bank);
+    let toStore = bank;
+    if (keys.length > QUIZ_CLOUD_MAX) {
+      toStore = {};
+      keys.slice(keys.length - QUIZ_CLOUD_MAX).forEach(k => { toStore[k] = bank[k]; });
+    }
+    try {
+      localStorage.setItem(QUIZ_CLOUD_BANK_KEY, JSON.stringify(toStore));
+    } catch (_) { /* ignore quota error; memory cache remains active */ }
+  }
+
+  function saveQuizPending() {
+    if (state.quiz.pendingQueue.length > QUIZ_PENDING_MAX) {
+      state.quiz.pendingQueue = state.quiz.pendingQueue.slice(-QUIZ_PENDING_MAX);
+    }
+    try {
+      localStorage.setItem(QUIZ_PENDING_KEY, JSON.stringify(state.quiz.pendingQueue));
+    } catch (_) { /* ignore */ }
+  }
+
+  function saveQuizMeta() {
+    try {
+      localStorage.setItem(QUIZ_META_KEY, JSON.stringify(state.quiz.meta));
+    } catch (_) { /* ignore */ }
+  }
+
+  async function syncQuizCloudBank(opts = {}) {
+    const qz = state.quiz;
+    const url = getQuizRelayUrl();
+    if (!url) {
+      if (!opts.silent) {
+        qz.error = '尚未設定有效的 Google Apps Script 網址（https://script.google.com/macros/s/.../exec）。';
+        qz.statusText = '';
+        safeRefreshQuizViews();
+      }
+      return false;
+    }
+    if (qz.syncing) return false;
+    if (opts.silent && opts.minGapMs && (Date.now() - (qz.meta.lastSyncAt || 0) < opts.minGapMs)) {
+      return false;
+    }
+
+    qz.syncing = true;
+    qz.error = '';
+    if (!opts.silent) {
+      qz.statusText = '正在同步雲端試算表題庫…';
+      safeRefreshQuizViews();
+    }
+    renderModuleBar();
+
+    try {
+      const sep = url.includes('?') ? '&' : '?';
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const tid = ctrl ? setTimeout(() => ctrl.abort(), 12000) : null;
+      const res = await fetch(`${url}${sep}action=list&t=${Date.now()}`, {
+        method: 'GET',
+        mode: 'cors',
+        redirect: 'follow',
+        cache: 'no-store',
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      if (tid) clearTimeout(tid);
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || !data.ok || typeof data.items !== 'object') {
+        throw new Error(data?.error || `HTTP ${res.status}（請確認 GAS 部署存取權設為「所有人」）`);
+      }
+
+      qz.cloudBank = data.items || {};
+      const cnt = Number(data.count ?? Object.keys(qz.cloudBank).length) || 0;
+      qz.meta.cloudCount = cnt;
+      qz.meta.cloudUpdatedAt = String(data.updatedAt || '');
+      qz.meta.lastSyncAt = Date.now();
+      saveQuizCloudBank();
+      saveQuizMeta();
+
+      qz.statusText = `雲端題庫已同步（共 ${cnt} 題）`;
+      if (!opts.silent) {
+        addLog(`[知識王] 雲端試算表題庫同步完成：共 ${cnt} 題。`);
+        setStatus(`知識王雲端已同步（${cnt} 題）`);
+      }
+      if (qz.inQuizRound && !qz.answeredOnScreen && qz.currentKey && (!qz.currentAnswerInfo || qz.currentAnswerInfo.source === 'ai')) {
+        const hit = lookupQuizAnswerLocalOrCloud(qz.currentKey, qz.currentOptions);
+        if (hit) {
+          qz.currentAnswerInfo = hit;
+          applyQuizOptionHighlight();
+        }
+      }
+      return true;
+    } catch (err) {
+      const msg = err?.message || String(err);
+      qz.error = /Failed to fetch|NetworkError|Load failed/i.test(msg)
+        ? `連線試算表中繼失敗（可能是 CSP 限制或 GAS 未部署為「所有人」存取）：${msg}`
+        : `同步失敗：${msg}`;
+      if (!opts.silent) addLog(`[知識王] ${qz.error}`);
+      return false;
+    } finally {
+      qz.syncing = false;
+      renderModuleBar();
+      safeRefreshQuizViews();
+      renderNav();
+      updateFooterUI();
+    }
+  }
+
+  async function testQuizRelayPing() {
+    const qz = state.quiz;
+    const url = getQuizRelayUrl();
+    if (!url) {
+      qz.error = '請先貼上有效的 Google Apps Script 網址（結尾通常為 /exec）並按「儲存設定」。';
+      safeRefreshQuizViews();
+      return false;
+    }
+    qz.testing = true;
+    qz.error = '';
+    qz.statusText = '正在測試中繼連線…';
+    safeRefreshQuizViews();
+    try {
+      const sep = url.includes('?') ? '&' : '?';
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const tid = ctrl ? setTimeout(() => ctrl.abort(), 10000) : null;
+      const res = await fetch(`${url}${sep}action=ping&t=${Date.now()}`, {
+        method: 'GET',
+        mode: 'cors',
+        redirect: 'follow',
+        cache: 'no-store',
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      if (tid) clearTimeout(tid);
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || !data.ok) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+      const pwNote = data.passcodeRequired ? '需填寫寫入密碼' : '免密碼開放回傳';
+      qz.statusText = `連線成功！試算表目前 ${data.count ?? 0} 題（${pwNote}｜${data.serverTime || ''}）`;
+      addLog(`[知識王] 中繼連線測試成功：${qz.statusText}`);
+      setStatus('知識王試算表中繼連線成功');
+      return true;
+    } catch (err) {
+      const msg = err?.message || String(err);
+      qz.error = `連線測試失敗：${msg}（請確認 Apps Script 部署為「網頁應用程式 / 誰可以存取：所有人」且 URL 為 /exec）`;
+      addLog(`[知識王] ${qz.error}`);
+      return false;
+    } finally {
+      qz.testing = false;
+      safeRefreshQuizViews();
+    }
+  }
+
+  async function uploadQuizEntriesToRelay(entries, action = 'submit', retryCount = 0) {
+    const url = getQuizRelayUrl();
+    if (!url) throw new Error('尚未設定 Google Apps Script 網址');
+    const bodyStr = JSON.stringify({
+      action,
+      passcode: String(settings.quiz?.passcode || '').trim(),
+      entries: entries.map(e => ({
+        question: e.q,
+        answer: e.a,
+        source: e.src || 'game-dom',
+        answeredAt: e.t || Date.now()
+      }))
+    });
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const tid = ctrl ? setTimeout(() => ctrl.abort(), 18000) : null;
+    try {
+      // 使用 text/plain 避開 CORS OPTIONS 預檢請求（Google Apps Script 網頁應用程式標準寫法）
+      const res = await fetch(url, {
+        method: 'POST',
+        mode: 'cors',
+        redirect: 'follow',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: bodyStr,
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      const data = await res.json().catch(() => null);
+      if (data && data.retryable && retryCount < 2) {
+        await sleep(500 + Math.floor(Math.random() * 1200));
+        return uploadQuizEntriesToRelay(entries, action, retryCount + 1);
+      }
+      if (!res.ok || !data || !data.ok) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+      return data;
+    } finally {
+      if (tid) clearTimeout(tid);
+    }
+  }
+
+  async function uploadQuizPending(opts = {}) {
+    const qz = state.quiz;
+    if (qz.uploading) return false;
+    const url = getQuizRelayUrl();
+    if (!url) {
+      if (!opts.silent) {
+        qz.error = '尚未設定試算表中繼網址，新題已安全保留在本機待上傳佇列。';
+        safeRefreshQuizViews();
+      }
+      return false;
+    }
+    if (!qz.pendingQueue.length) {
+      if (!opts.silent) {
+        qz.statusText = '目前沒有待上傳的新題。';
+        safeRefreshQuizViews();
+      }
+      return true;
+    }
+
+    qz.uploading = true;
+    qz.error = '';
+    if (!opts.silent) {
+      qz.statusText = `正在上傳 ${qz.pendingQueue.length} 題至 Google 試算表…`;
+      safeRefreshQuizViews();
+    }
+    renderModuleBar();
+
+    try {
+      const batch = qz.pendingQueue.slice(0, 15);
+      const data = await uploadQuizEntriesToRelay(batch, 'submit');
+      const sentKeys = new Set(batch.map(x => x.key));
+      batch.forEach(item => {
+        if (!qz.cloudBank[item.key]) qz.cloudBank[item.key] = item.a;
+      });
+      qz.pendingQueue = qz.pendingQueue.filter(x => !sentKeys.has(x.key));
+      qz.meta.lastUploadAt = Date.now();
+      qz.meta.cloudCount = Number(data.totalCount ?? Object.keys(qz.cloudBank).length) || 0;
+      qz.meta.cloudUpdatedAt = String(data.updatedAt || qz.meta.cloudUpdatedAt);
+      saveQuizPending();
+      saveQuizCloudBank();
+      saveQuizMeta();
+
+      const msg = `已同步試算表：新增 ${data.added || 0} 題、確認 ${data.confirmed || 0} 題${data.conflicts ? `、異議 ${data.conflicts} 題(保留原答案)` : ''}（雲端共 ${qz.meta.cloudCount} 題）`;
+      qz.lastUploadResult = msg;
+      qz.statusText = msg;
+      addLog(`[知識王] ${msg}`);
+      if (!opts.silent) setStatus(msg);
+
+      if (qz.pendingQueue.length > 0) {
+        setTimeout(() => uploadQuizPending({ silent: true, auto: true }), 900);
+      }
+      return true;
+    } catch (err) {
+      const msg = err?.message || String(err);
+      qz.error = `上傳失敗（已保留在本機，稍後可重試）：${msg}`;
+      addLog(`[知識王] ${qz.error}`);
+      return false;
+    } finally {
+      qz.uploading = false;
+      renderModuleBar();
+      safeRefreshQuizViews();
+      renderNav();
+      updateFooterUI();
+    }
+  }
+
+  async function uploadAllLocalQuizToCloud() {
+    const qz = state.quiz;
+    if (qz.uploading) return;
+    const url = getQuizRelayUrl();
+    if (!url) {
+      window.alert('請先填入有效的 Google Apps Script 試算表中繼網址並儲存。');
+      return;
+    }
+    const keys = Object.keys(qz.localBank || {});
+    if (!keys.length) {
+      window.alert('目前本機題庫是空的，沒有題目可匯入雲端。');
+      return;
+    }
+    if (!window.confirm(`確定將本機 ${keys.length} 題批次匯入雲端 Google 試算表嗎？（重複題會自動去重並增加確認次數，不會覆蓋既有正解）`)) return;
+
+    qz.uploading = true;
+    qz.error = '';
+    renderModuleBar();
+    safeRefreshQuizViews();
+
+    let totalAdded = 0;
+    let totalConfirmed = 0;
+    let totalConflicts = 0;
+    try {
+      const allEntries = keys.map(k => ({
+        key: k,
+        q: qz.localBank[k]?.q || '',
+        a: qz.localBank[k]?.a || '',
+        t: qz.localBank[k]?.t || Date.now(),
+        src: 'batch-import'
+      })).filter(x => x.q && x.a);
+
+      const chunkSize = 150;
+      for (let i = 0; i < allEntries.length; i += chunkSize) {
+        const chunk = allEntries.slice(i, i + chunkSize);
+        qz.statusText = `正在匯入第 ${i + 1}～${Math.min(i + chunk.length, allEntries.length)} / ${allEntries.length} 題…`;
+        safeRefreshQuizViews();
+        const data = await uploadQuizEntriesToRelay(chunk, 'import');
+        totalAdded += Number(data.added || 0);
+        totalConfirmed += Number(data.confirmed || 0);
+        totalConflicts += Number(data.conflicts || 0);
+        chunk.forEach(item => {
+          if (!qz.cloudBank[item.key]) qz.cloudBank[item.key] = item.a;
+        });
+        qz.meta.cloudCount = Number(data.totalCount ?? Object.keys(qz.cloudBank).length) || 0;
+        if (i + chunkSize < allEntries.length) await sleep(600);
+      }
+
+      qz.pendingQueue = [];
+      qz.meta.lastUploadAt = Date.now();
+      saveQuizPending();
+      saveQuizCloudBank();
+      saveQuizMeta();
+      const summary = `批次匯入完成：新增 ${totalAdded} 題、確認 ${totalConfirmed} 題${totalConflicts ? `、異議 ${totalConflicts} 題` : ''}（雲端共 ${qz.meta.cloudCount} 題）。`;
+      qz.statusText = summary;
+      qz.lastUploadResult = summary;
+      addLog(`[知識王] ${summary}`);
+      setStatus(summary);
+    } catch (err) {
+      qz.error = `批次匯入失敗：${err?.message || err}`;
+      addLog(`[知識王] ${qz.error}`);
+    } finally {
+      qz.uploading = false;
+      renderModuleBar();
+      safeRefreshQuizViews();
+      renderNav();
+      updateFooterUI();
+    }
+  }
+
+  function exportQuizBankJson() {
+    const qz = state.quiz;
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      version: VERSION,
+      localBank: qz.localBank,
+      pendingQueue: qz.pendingQueue,
+      cloudCount: Object.keys(qz.cloudBank).length
+    };
+    const json = JSON.stringify(payload, null, 2);
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `szg-quiz-bank-v${VERSION}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    addLog(`[知識王] 已匯出本機題庫備份（${Object.keys(qz.localBank).length} 題）。`);
+    setStatus('知識王題庫 JSON 已下載');
+  }
+
+  function importQuizBankJsonText(rawText) {
+    const qz = state.quiz;
+    try {
+      const parsed = JSON.parse(rawText);
+      let imported = 0;
+      const addOne = (q, a, t) => {
+        const cleanQ = norm(q);
+        const cleanA = norm(a);
+        const k = normQuizKey(cleanQ);
+        if (!k || !cleanQ || !cleanA) return;
+        if (!qz.localBank[k]) imported++;
+        qz.localBank[k] = { q: cleanQ, a: cleanA, t: Number(t) || Date.now() };
+      };
+      if (parsed && typeof parsed.localBank === 'object' && !Array.isArray(parsed.localBank)) {
+        Object.keys(parsed.localBank).forEach(k => {
+          const v = parsed.localBank[k];
+          if (v && typeof v === 'object') addOne(v.q || k, v.a, v.t);
+          else if (typeof v === 'string') addOne(k, v);
+        });
+      } else if (Array.isArray(parsed)) {
+        parsed.forEach(item => {
+          if (item && typeof item === 'object') addOne(item.q || item.question, item.a || item.answer, item.t || item.answeredAt);
+        });
+      } else if (parsed && typeof parsed === 'object') {
+        Object.keys(parsed).forEach(k => {
+          const v = parsed[k];
+          if (typeof v === 'string') addOne(k, v);
+          else if (v && typeof v === 'object' && (v.a || v.answer)) addOne(v.q || v.question || k, v.a || v.answer, v.t);
+        });
+      }
+      saveQuizLocalBank();
+      const msg = `匯入完成：新增 ${imported} 題（本機目前共 ${Object.keys(qz.localBank).length} 題）。`;
+      qz.statusText = msg;
+      addLog(`[知識王] ${msg}`);
+      safeRefreshQuizViews();
+      renderNav();
+    } catch (err) {
+      qz.error = `匯入 JSON 失敗：${err?.message || err}`;
+      safeRefreshQuizViews();
+    }
+  }
+
+  function spacedTextExcludeQuizBadge(el) {
+    if (!el) return '';
+    try {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+        acceptNode: node => {
+          const p = node.parentElement;
+          if (p && p.closest && p.closest('[data-szg-quiz-badge]')) return NodeFilter.FILTER_REJECT;
+          return NodeFilter.FILTER_ACCEPT;
+        }
+      });
+      const parts = [];
+      let n;
+      while ((n = walker.nextNode())) {
+        const t = String(n.nodeValue || '').trim();
+        if (t) parts.push(t);
+      }
+      return parts.join(' ').replace(/\s+/g, ' ').trim();
+    } catch (_) {
+      return norm(el.textContent || '');
+    }
+  }
+
+  function parseKnowledgeOptionEl(btn) {
+    const idx = Number(btn.getAttribute('data-knowledge-option'));
+    const rawText = spacedTextExcludeQuizBadge(btn);
+    const isCorrectMark = /[✓✔]\s*正確答案/.test(rawText) || /正確答案/.test(rawText);
+    const isWrongMark = /[✗×✕]\s*回答錯誤/.test(rawText) || /回答錯誤/.test(rawText);
+    let cleaned = rawText
+      .replace(/[✓✔✗×✕]?\s*(?:正確答案|回答錯誤).*$/, '')
+      .trim();
+    let label = ['A', 'B', 'C', 'D'][idx] || String(idx + 1);
+    const mLead = cleaned.match(/^([A-Da-d])(?:\s+|[.、．:：]+\s*)(.+)$/);
+    if (mLead) {
+      label = mLead[1].toUpperCase();
+      cleaned = norm(mLead[2]);
+    }
+    return { idx, label, text: cleaned, rawText, isCorrectMark, isWrongMark, el: btn };
+  }
+
+  function readKnowledgeDomState() {
+    const optBtns = Array.from(document.querySelectorAll('button[data-knowledge-option], [role="button"][data-knowledge-option]'))
+      .filter(el => !inPanel(el) && isVisible(el));
+    const tabBtn = document.querySelector('button[data-leisure-tab="knowledge"]');
+    const tabActive = !!(tabBtn && isVisible(tabBtn) && (
+      tabBtn.getAttribute('aria-selected') === 'true' ||
+      tabBtn.getAttribute('aria-pressed') === 'true' ||
+      /active|selected|on/i.test(String(tabBtn.className || ''))
+    ));
+    const hasKnowledgeHeading = Array.from(document.querySelectorAll('h1, h2, h3, h4, [role="heading"]'))
+      .some(el => !inPanel(el) && isVisible(el) && norm(el.textContent) === '知識王');
+    const onKnowledgePage = optBtns.length > 0 || tabActive || (hasKnowledgeHeading && !!(document.getElementById('knowledgeSkip') || findButton('開始作答')));
+
+    if (!onKnowledgePage) {
+      return { onKnowledgePage: false, inQuizRound: false, question: '', options: [], progress: '', answered: false };
+    }
+
+    if (!optBtns.length) {
+      return { onKnowledgePage: true, inQuizRound: false, question: '', options: [], progress: '', answered: false };
+    }
+
+    optBtns.sort((a, b) => (Number(a.getAttribute('data-knowledge-option')) || 0) - (Number(b.getAttribute('data-knowledge-option')) || 0));
+    const options = optBtns.map(parseKnowledgeOptionEl);
+    const firstRect = optBtns[0].getBoundingClientRect();
+
+    let question = '';
+    let bestGap = Infinity;
+    const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, [role="heading"]'))
+      .filter(el => !inPanel(el) && isVisible(el));
+    for (const h of headings) {
+      const txt = spacedTextExcludeQuizBadge(h);
+      if (!txt || txt === '知識王' || txt === '休閒娛樂' || /^本輪答對/.test(txt) || /^今日剩餘/.test(txt)) continue;
+      if (/^第\s*\d+\s*[/／]\s*\d+\s*題$/.test(txt)) continue;
+      const r = h.getBoundingClientRect();
+      const gap = firstRect.top - r.bottom;
+      if (gap >= -12 && gap < bestGap) {
+        bestGap = gap;
+        question = txt;
+      }
+    }
+    if (!question) {
+      const fallback = Array.from(document.querySelectorAll('p, div'))
+        .filter(el => !inPanel(el) && isVisible(el) && (!el.children || el.children.length <= 2));
+      for (const el of fallback) {
+        const txt = spacedTextExcludeQuizBadge(el);
+        if (!txt || txt.length < 6 || txt.length > 220) continue;
+        if (/^(知識王|休閒娛樂|不限時|已作答|跳過此題|開始作答)/.test(txt)) continue;
+        if (/^今日剩餘|^第\s*\d+\s*[/／]\s*\d+\s*題/.test(txt)) continue;
+        const r = el.getBoundingClientRect();
+        const gap = firstRect.top - r.bottom;
+        if (gap >= 0 && gap < 160 && gap < bestGap && (/[？?]/.test(txt) || txt.length >= 12)) {
+          bestGap = gap;
+          question = txt;
+        }
+      }
+    }
+
+    let progress = '';
+    let hasAnsweredBadge = false;
+    const shortNodes = Array.from(document.querySelectorAll('span, div, p'))
+      .filter(el => !inPanel(el) && isVisible(el) && (!el.children || el.children.length <= 1));
+    for (const el of shortNodes) {
+      const t = spacedTextExcludeQuizBadge(el);
+      if (!progress) {
+        const m = t.match(/^第\s*(\d+\s*[/／]\s*\d+)\s*題$/);
+        if (m) progress = m[1].replace(/\s+/g, '');
+      }
+      if (t === '已作答') hasAnsweredBadge = true;
+    }
+
+    const answered = hasAnsweredBadge || options.some(o => o.isCorrectMark || o.isWrongMark);
+    return { onKnowledgePage: true, inQuizRound: true, question, options, progress, answered };
+  }
+
+  function matchOptionIdxByAnswer(options, answerText) {
+    if (!Array.isArray(options) || !options.length || !answerText) return null;
+    const targetExact = normQuizKey(answerText);
+    const targetBare = stripQuizBrackets(answerText);
+    if (!targetExact) return null;
+
+    const exactHit = options.find(o => normQuizKey(o.text) === targetExact);
+    if (exactHit) return exactHit.idx;
+
+    if (targetBare) {
+      const bareHit = options.find(o => stripQuizBrackets(o.text) === targetBare);
+      if (bareHit) return bareHit.idx;
+    }
+
+    if (targetBare.length >= 2) {
+      const subHits = options.filter(o => {
+        const ob = stripQuizBrackets(o.text);
+        return ob.length >= 2 && (ob.includes(targetBare) || targetBare.includes(ob));
+      });
+      if (subHits.length === 1) return subHits[0].idx;
+    }
+    return null;
+  }
+
+  function clearQuizOptionHighlights() {
+    document.querySelectorAll('.szg-quiz-rec-bank, .szg-quiz-rec-ai').forEach(el => {
+      el.classList.remove('szg-quiz-rec-bank', 'szg-quiz-rec-ai');
+    });
+    document.querySelectorAll('[data-szg-quiz-badge]').forEach(el => el.remove());
+  }
+
+  function applyQuizOptionHighlight() {
+    clearQuizOptionHighlights();
+    const qz = state.quiz;
+    if (!settings.quiz?.highlightOnGame) return;
+    if (!qz.inQuizRound || qz.answeredOnScreen) return;
+    const info = qz.currentAnswerInfo;
+    if (!info || info.optionIdx == null) return;
+
+    const btn = document.querySelector(`button[data-knowledge-option="${info.optionIdx}"], [role="button"][data-knowledge-option="${info.optionIdx}"]`);
+    if (!btn || !isVisible(btn)) return;
+
+    ensureQuizHighlightStyle();
+    const isBank = info.source === 'local' || info.source === 'cloud';
+    btn.classList.add(isBank ? 'szg-quiz-rec-bank' : 'szg-quiz-rec-ai');
+
+    const badge = document.createElement('span');
+    badge.setAttribute('data-szg-quiz-badge', '1');
+    badge.className = `szg-quiz-badge ${isBank ? 'bank' : 'ai'}`;
+    badge.textContent = info.source === 'local'
+      ? '本機題庫'
+      : info.source === 'cloud'
+        ? '雲端題庫'
+        : `AI 推薦${info.confidence ? `・${info.confidence}` : ''}`;
+    btn.appendChild(badge);
+  }
+
+  function lookupQuizAnswerLocalOrCloud(key, options) {
+    const qz = state.quiz;
+    if (!key) return null;
+    const loc = qz.localBank[key];
+    if (loc && loc.a) {
+      const idx = matchOptionIdxByAnswer(options, loc.a);
+      if (idx != null) {
+        return {
+          source: 'local',
+          optionIdx: idx,
+          answerText: loc.a,
+          reason: '命中本機已驗證題庫（零 API 消耗）',
+          confidence: '極高',
+          sources: []
+        };
+      }
+    }
+    const cldAns = qz.cloudBank[key];
+    if (typeof cldAns === 'string' && cldAns.trim()) {
+      const idx = matchOptionIdxByAnswer(options, cldAns);
+      if (idx != null) {
+        return {
+          source: 'cloud',
+          optionIdx: idx,
+          answerText: cldAns.trim(),
+          reason: '命中 Google 試算表共用題庫（零 API 消耗）',
+          confidence: '極高',
+          sources: []
+        };
+      }
+    }
+    return null;
+  }
+
+  function buildQuizGoogleQuery() {
+    const qz = state.quiz;
+    if (!qz.currentQuestion) return '';
+    const optStr = (qz.currentOptions || []).map(o => `${o.label} ${o.text}`).join(' ');
+    return `${qz.currentQuestion} ${optStr}`.trim();
+  }
+
+  function openGoogleSearchForQuiz() {
+    const query = buildQuizGoogleQuery();
+    if (!query) return;
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(query).catch(() => {});
+    }
+    const url = `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+    try {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    } catch (_) {
+      window.alert(`已複製題目（若未能自動開新分頁請手動貼到 Google）：\n\n${query}`);
+    }
+  }
+
+  async function runQuizAiSearch(opts = {}) {
+    const qz = state.quiz;
+    if (qz.aiLoading) return false;
+    if (!qz.inQuizRound || !qz.currentQuestion || !qz.currentOptions.length) {
+      if (!opts.silent) {
+        qz.aiError = '目前畫面上沒有進行中的知識王題目。';
+        safeRefreshQuizViews();
+      }
+      return false;
+    }
+
+    const key = (settings.ex.geminiApiKey || '').trim();
+    if (!key) {
+      qz.aiError = '尚未填入 Gemini API Key，可於「題庫」分頁下方填入，或直接點「開 Google 搜尋」。';
+      safeRefreshQuizViews();
+      return false;
+    }
+
+    const qKeySnapshot = qz.currentKey;
+    const model = EX_LEGACY_MODEL_MAP[settings.ex.geminiModel] || settings.ex.geminiModel || 'gemini-4-hydrogen';
+    const optLines = qz.currentOptions.map(o => `${o.label}. ${o.text}`).join('\n');
+    const prompt = [
+      '你是一位知識競賽查證助手。請務必先使用 Google 搜尋查證事實，逐一比對下列 4 個選項後再選出正確答案，切勿憑模糊記憶亂猜。',
+      '請嚴格依照下列 3 行繁體中文格式回覆，不要加上多餘前言：',
+      '推薦：<選項代號 A/B/C/D> <選項完整文字>',
+      '把握：<高 或 中 或 低>',
+      '理由：<一句精簡白話的查證依據，40字以內>',
+      '',
+      `題目：${qz.currentQuestion}`,
+      '選項：',
+      optLines
+    ].join('\n');
+
+    qz.aiLoading = true;
+    qz.aiError = '';
+    qz.lastQueriedKey = qKeySnapshot;
+    renderModuleBar();
+    safeRefreshQuizViews();
+    updateFooterUI();
+
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`;
+      const body = {
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 1.0, maxOutputTokens: 450 },
+        tools: [{ google_search: {} }]
+      };
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const tid = ctrl ? setTimeout(() => ctrl.abort(), 16000) : null;
+      const res = await fetch(url, {
+        method: 'POST',
+        mode: 'cors',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      if (tid) clearTimeout(tid);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error?.message || `HTTP ${res.status}`);
+      }
+
+      if (state.quiz.currentKey !== qKeySnapshot) return false;
+
+      const cand = data?.candidates?.[0];
+      const text = (cand?.content?.parts || []).map(p => p.text || '').join('').trim();
+      if (!text) throw new Error('模型回傳空白内容');
+
+      const chunks = cand?.groundingMetadata?.groundingChunks || [];
+      const sources = [];
+      const seenUris = new Set();
+      chunks.forEach(ch => {
+        const web = ch?.web;
+        if (web?.uri && !seenUris.has(web.uri)) {
+          seenUris.add(web.uri);
+          sources.push({ title: web.title || web.uri, uri: web.uri });
+        }
+      });
+
+      const mRec = text.match(/推薦\s*[:：]\s*([^\n]+)/);
+      const mConf = text.match(/把握\s*[:：]\s*(高|中|低)/);
+      const mReason = text.match(/理由\s*[:：]\s*([^\n]+)/);
+      const recLine = mRec ? norm(mRec[1]) : text.split('\n')[0];
+
+      let matchedIdx = null;
+      const mLetter = recLine.match(/^([A-Da-d])(?:[\s\.、．:：]|$)/);
+      if (mLetter) {
+        const wantLabel = mLetter[1].toUpperCase();
+        const found = qz.currentOptions.find(o => o.label === wantLabel);
+        if (found) matchedIdx = found.idx;
+      }
+      if (matchedIdx == null) {
+        const strippedRec = recLine.replace(/^[A-Da-d][\s\.、．:：]+/, '').trim();
+        matchedIdx = matchOptionIdxByAnswer(qz.currentOptions, strippedRec);
+      }
+      if (matchedIdx == null) {
+        matchedIdx = matchOptionIdxByAnswer(qz.currentOptions, text);
+      }
+
+      const chosenOpt = matchedIdx != null ? qz.currentOptions.find(o => o.idx === matchedIdx) : null;
+      qz.currentAnswerInfo = {
+        source: 'ai',
+        optionIdx: matchedIdx,
+        answerText: chosenOpt ? chosenOpt.text : recLine,
+        confidence: mConf ? mConf[1] : '',
+        reason: mReason ? norm(mReason[1]) : text.slice(0, 80),
+        sources: sources.slice(0, 4),
+        modelUsed: model
+      };
+      applyQuizOptionHighlight();
+      addLog(`[知識王] AI 聯網解答：${chosenOpt ? `${chosenOpt.label} ${chosenOpt.text}` : recLine}${mConf ? `（把握：${mConf[1]}）` : ''}`);
+      return true;
+    } catch (err) {
+      if (state.quiz.currentKey !== qKeySnapshot) return false;
+      const msg = err?.message || String(err);
+      qz.aiError = `AI 聯網搜尋失敗：${msg}（已停用純記憶猜測，請點右側「開 Google 搜尋」）`;
+      addLog(`[知識王] ${qz.aiError}`);
+      return false;
+    } finally {
+      qz.aiLoading = false;
+      renderModuleBar();
+      safeRefreshQuizViews();
+      updateFooterUI();
+    }
+  }
+
+  async function enterKnowledgePage() {
+    const qz = state.quiz;
+    if (qz.entering) return false;
+    qz.entering = true;
+    try {
+      let tabBtn = document.querySelector('button[data-leisure-tab="knowledge"]');
+      if (tabBtn && isVisible(tabBtn)) {
+        tabBtn.click();
+        await sleep(300);
+        processKnowledgeDomTick();
+        return true;
+      }
+      const leisureBtn = findClickableByText(t => t === '休閒娛樂' || (t.includes('休閒娛樂') && t.length <= 8));
+      if (!leisureBtn) throw new Error('找不到「休閒娛樂」按鈕');
+      leisureBtn.click();
+      tabBtn = await waitFor(() => {
+        const b = document.querySelector('button[data-leisure-tab="knowledge"]');
+        return (b && isVisible(b)) ? b : null;
+      }, 5000);
+      if (!tabBtn) throw new Error('進入休閒娛樂後找不到「知識王」分頁');
+      tabBtn.click();
+      await sleep(350);
+      processKnowledgeDomTick();
+      return true;
+    } catch (err) {
+      qz.error = `進入知識王失敗：${err?.message || err}`;
+      addLog(`[知識王] ${qz.error}`);
+      safeRefreshQuizViews();
+      return false;
+    } finally {
+      qz.entering = false;
+    }
+  }
+
+  function scheduleQuizAutoUpload(delayMs = 700) {
+    const qz = state.quiz;
+    if (!settings.quiz?.autoUploadAfterRound || !getQuizRelayUrl()) return;
+    if (!qz.pendingQueue.length) return;
+    if (qz.autoUploadTimer) clearTimeout(qz.autoUploadTimer);
+    qz.autoUploadTimer = setTimeout(() => {
+      qz.autoUploadTimer = null;
+      uploadQuizPending({ silent: true, auto: true });
+    }, delayMs);
+  }
+
+  function processKnowledgeDomTick() {
+    const qz = state.quiz;
+    const snap = readKnowledgeDomState();
+    const prevOnPage = qz.onKnowledgePage;
+    const prevInRound = qz.inQuizRound;
+    const prevKey = qz.currentKey;
+    const prevAnswered = qz.answeredOnScreen;
+
+    qz.onKnowledgePage = snap.onKnowledgePage;
+    qz.inQuizRound = snap.inQuizRound;
+    qz.roundProgress = snap.progress;
+    qz.answeredOnScreen = snap.answered;
+
+    if (snap.onKnowledgePage && !prevOnPage) {
+      if (settings.quiz?.autoSyncOnEnter && getQuizRelayUrl()) {
+        syncQuizCloudBank({ silent: true, minGapMs: 60000 });
+      }
+    }
+
+    if (!snap.inQuizRound) {
+      clearQuizOptionHighlights();
+      if (qz.roundWasActive && snap.onKnowledgePage && qz.pendingQueue.length > 0) {
+        qz.roundWasActive = false;
+        scheduleQuizAutoUpload(700);
+      } else if (!snap.onKnowledgePage) {
+        qz.roundWasActive = false;
+      }
+      if (prevInRound) {
+        qz.currentKey = '';
+        qz.currentQuestion = '';
+        qz.currentOptions = [];
+        qz.currentAnswerInfo = null;
+        qz.aiError = '';
+        safeRefreshQuizViews();
+        updateFooterUI();
+      }
+      return;
+    }
+
+    qz.roundWasActive = true;
+    const qKey = normQuizKey(snap.question);
+    qz.currentQuestion = snap.question;
+    qz.currentOptions = snap.options;
+    qz.currentKey = qKey;
+
+    if (snap.answered && qKey && snap.question) {
+      clearQuizOptionHighlights();
+      const correctOpt = snap.options.find(o => o.isCorrectMark);
+      if (correctOpt && correctOpt.text && !qz.capturedKeysThisSession[qKey]) {
+        qz.capturedKeysThisSession[qKey] = correctOpt.text;
+        const now = Date.now();
+        qz.localBank[qKey] = { q: snap.question, a: correctOpt.text, t: now };
+        saveQuizLocalBank();
+
+        const cloudSame = qz.cloudBank[qKey] && normQuizKey(qz.cloudBank[qKey]) === normQuizKey(correctOpt.text);
+        if (!cloudSame && !qz.pendingQueue.some(x => x.key === qKey && normQuizKey(x.a) === normQuizKey(correctOpt.text))) {
+          qz.pendingQueue.push({
+            key: qKey,
+            q: snap.question,
+            a: correctOpt.text,
+            t: now,
+            src: 'game-dom'
+          });
+          saveQuizPending();
+          addLog(`[知識王] 已自動收錄正解：「${correctOpt.text}」（待上傳 ${qz.pendingQueue.length} 題）`);
+          if (qz.pendingQueue.length >= 5) {
+            scheduleQuizAutoUpload(1200);
+          }
+        } else {
+          addLog(`[知識王] 正解「${correctOpt.text}」已存在雲端題庫，略過重複上傳。`);
+        }
+        renderNav();
+      }
+      if (!prevAnswered || prevKey !== qKey) {
+        safeRefreshQuizViews();
+        updateFooterUI();
+      }
+      return;
+    }
+
+    if (qKey && (qKey !== prevKey || prevAnswered)) {
+      qz.currentAnswerInfo = null;
+      qz.aiError = '';
+      const bankHit = lookupQuizAnswerLocalOrCloud(qKey, snap.options);
+      if (bankHit) {
+        qz.currentAnswerInfo = bankHit;
+        addLog(`[知識王] 命中${bankHit.source === 'local' ? '本機' : '雲端'}題庫 → ${snap.options.find(o => o.idx === bankHit.optionIdx)?.label || ''} ${bankHit.answerText}`);
+      } else if (settings.quiz?.autoAiOnMiss && (settings.ex.geminiApiKey || '').trim() && qz.lastQueriedKey !== qKey) {
+        runQuizAiSearch({ silent: true });
+      }
+      applyQuizOptionHighlight();
+      safeRefreshQuizViews();
+      updateFooterUI();
+    }
+  }
+
+  function startQuizWatcher() {
+    const qz = state.quiz;
+    if (qz.observer || !document.body) return;
+
+    const scheduleTick = () => {
+      if (qz.debounceTimer) clearTimeout(qz.debounceTimer);
+      qz.debounceTimer = setTimeout(() => {
+        qz.debounceTimer = null;
+        try { processKnowledgeDomTick(); } catch (_) { /* ignore */ }
+      }, 120);
+    };
+
+    try {
+      qz.observer = new MutationObserver(muts => {
+        for (const m of muts) {
+          const t = m.target;
+          if (!t) continue;
+          if (t.closest && (t.closest(`#${ROOT_ID}`) || t.closest('[data-szg-quiz-badge]'))) continue;
+          if (m.addedNodes?.length === 1 && m.addedNodes[0]?.hasAttribute?.('data-szg-quiz-badge')) continue;
+          if (m.removedNodes?.length === 1 && m.removedNodes[0]?.hasAttribute?.('data-szg-quiz-badge')) continue;
+          scheduleTick();
+          break;
+        }
+      });
+      qz.observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+    } catch (_) { /* ignore */ }
+
+    if (!qz.pollTimer) {
+      qz.pollTimer = setInterval(() => {
+        try {
+          if (document.querySelector('button[data-knowledge-option], button[data-leisure-tab="knowledge"]') || qz.inQuizRound || qz.onKnowledgePage) {
+            processKnowledgeDomTick();
+          }
+        } catch (_) { /* ignore */ }
+      }, 650);
+    }
+    try { processKnowledgeDomTick(); } catch (_) { /* ignore */ }
+  }
+
+  function safeRefreshQuizViews() {
+    const act = document.activeElement;
+    const isTypingInQuiz = !!(act && inPanel(act) && /^(INPUT|SELECT|TEXTAREA)$/.test(act.tagName) && act.closest('[data-view="quiz_bank"]'));
+    renderQuizLive();
+    if (!isTypingInQuiz) renderQuizBank();
+  }
+
+  function renderQuizLive() {
+    const el = dom.views?.quiz_live;
+    if (!el) return;
+    const qz = state.quiz;
+    const cfg = settings.quiz;
+    const hasRelay = !!getQuizRelayUrl();
+    const hasKey = !!(settings.ex.geminiApiKey || '').trim();
+    const localCount = Object.keys(qz.localBank || {}).length;
+    const cloudCount = Object.keys(qz.cloudBank || {}).length;
+    const pendCount = (qz.pendingQueue || []).length;
+    const info = qz.currentAnswerInfo;
+    const lastSyncStr = qz.meta.lastSyncAt
+      ? new Date(qz.meta.lastSyncAt).toLocaleTimeString('zh-TW', { hour12: false })
+      : '尚未同步';
+
+    el.innerHTML = `
+      <div class="hub-card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
+          <div style="display:flex;align-items:center;gap:6px">
+            <strong>知識王雲端題庫</strong>
+            <span class="hub-tag ${hasRelay ? 'exact' : 'near'}">${hasRelay ? '試算表已連線' : '未填中繼網址'}</span>
+          </div>
+          <div style="display:flex;gap:5px">
+            <button type="button" class="hub-btn-sm" data-qz-act="sync" ${qz.syncing || !hasRelay ? 'disabled' : ''}>${qz.syncing ? '同步中…' : '刷新雲端'}</button>
+            ${pendCount ? `<button type="button" class="hub-btn-sm active" data-qz-act="upload" ${qz.uploading || !hasRelay ? 'disabled' : ''}>${qz.uploading ? '上傳中…' : `上傳(${pendCount})`}</button>` : ''}
+          </div>
+        </div>
+        <div class="hub-kpi-grid" style="margin-bottom:6px">
+          <div class="hub-kpi accent"><strong>${cloudCount}</strong><span>雲端試算表</span></div>
+          <div class="hub-kpi"><strong>${localCount}</strong><span>本機已記</span></div>
+          <div class="hub-kpi"><strong>${pendCount}</strong><span>待上傳</span></div>
+        </div>
+        <div style="font-size:10.5px;color:var(--muted);line-height:1.5">
+          上次同步：${escapeHtml(lastSyncStr)}${hasRelay ? '' : '｜請到「題庫」分頁貼上你的 Google Apps Script 網址（免 PAT 即可多人共用）。'}
+          ${qz.statusText ? `<br><span style="color:var(--accent)">${escapeHtml(qz.statusText)}</span>` : ''}
+          ${qz.error ? `<br><span style="color:var(--danger)">${escapeHtml(qz.error)}</span>` : ''}
+        </div>
+      </div>
+
+      ${!qz.onKnowledgePage ? `
+        <div class="hub-card" style="text-align:center;padding:18px 14px">
+          <div style="font-weight:800;margin-bottom:6px">目前不在知識王畫面</div>
+          <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px">進入知識王後會自動同步雲端題庫、比對題目並在選項上高亮推薦答案。</div>
+          <button type="button" class="hub-btn-sm active" style="padding:7px 14px" data-qz-act="enter">前往休閒娛樂 → 知識王</button>
+        </div>
+      ` : !qz.inQuizRound ? `
+        <div class="hub-card" style="text-align:center;padding:18px 14px">
+          <div style="font-weight:800;margin-bottom:6px">已在知識王大廳／結算頁</div>
+          <div style="font-size:11.5px;color:var(--muted);line-height:1.55">
+            按下遊戲裡的「開始作答」後，小幫手會自動比對題庫（或用 AI 聯網查證）並框出推薦選項。<br>
+            每答完一題會自動抓取「✓ 正確答案」，五題結束自動上傳試算表。
+          </div>
+        </div>
+      ` : `
+        <div class="hub-card" style="border-color:${info ? (info.source === 'ai' ? 'var(--warn)' : 'var(--success)') : 'var(--border)'}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
+            <span class="hub-section-title">${qz.roundProgress ? `第 ${escapeHtml(qz.roundProgress)} 題` : '目前題目'}</span>
+            ${qz.answeredOnScreen
+              ? '<span class="hub-tag exact">已作答・已偵測正解</span>'
+              : info
+                ? `<span class="hub-tag ${info.source === 'ai' ? 'near' : 'exact'}">${info.source === 'local' ? '命中本機題庫' : info.source === 'cloud' ? '命中雲端題庫' : `AI 聯網搜尋${info.confidence ? `・把握${info.confidence}` : ''}`}</span>`
+                : qz.aiLoading
+                  ? '<span class="hub-tag float">AI 搜尋中…</span>'
+                  : '<span class="hub-tag">題庫未收錄</span>'
+            }
+          </div>
+
+          <div style="font-size:13px;font-weight:800;line-height:1.55;margin-bottom:8px">${escapeHtml(qz.currentQuestion || '（讀取題目中…）')}</div>
+
+          <div style="display:flex;flex-direction:column;gap:5px;margin-bottom:8px">
+            ${(qz.currentOptions || []).map(o => {
+              const isRec = !qz.answeredOnScreen && info && info.optionIdx === o.idx;
+              const isCor = qz.answeredOnScreen && o.isCorrectMark;
+              const isWrg = qz.answeredOnScreen && o.isWrongMark;
+              const borderCol = isCor ? 'var(--success)' : isWrg ? 'var(--danger)' : isRec ? (info.source === 'ai' ? 'var(--warn)' : 'var(--success)') : 'var(--border)';
+              const bgCol = (isCor || (isRec && info.source !== 'ai')) ? 'var(--success-soft)' : isWrg ? 'var(--danger-soft)' : isRec ? 'var(--warn-soft)' : 'var(--surface-2)';
+              return `
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 9px;border-radius:9px;border:1px solid ${borderCol};background:${bgCol};font-size:12px">
+                  <span><strong>${escapeHtml(o.label)}.</strong> ${escapeHtml(o.text)}</span>
+                  ${isCor ? '<span class="hub-tag exact">正解</span>' : isWrg ? '<span class="hub-tag none">答錯</span>' : isRec ? `<span class="hub-tag ${info.source === 'ai' ? 'near' : 'exact'}">推薦</span>` : ''}
+                </div>
+              `;
+            }).join('')}
+          </div>
+
+          ${info && !qz.answeredOnScreen ? `
+            <div style="font-size:11.5px;line-height:1.55;background:var(--surface-2);border-radius:9px;padding:7px 9px;margin-bottom:8px">
+              <strong>推薦：</strong>${escapeHtml(info.answerText)}<br>
+              <span style="color:var(--muted)">依據：${escapeHtml(info.reason || '')}</span>
+              ${(info.sources && info.sources.length) ? `
+                <div style="margin-top:4px;font-size:10.5px;display:flex;gap:6px;flex-wrap:wrap">
+                  ${info.sources.map(s => `<a href="${escapeHtml(s.uri)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:underline">${escapeHtml(s.title.slice(0, 18))}</a>`).join('')}
+                </div>
+              ` : ''}
+            </div>
+          ` : ''}
+
+          ${qz.aiError ? `<div style="font-size:11px;color:var(--danger);line-height:1.5;margin-bottom:8px">${escapeHtml(qz.aiError)}</div>` : ''}
+
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="hub-btn-sm active" data-qz-act="ai" ${qz.aiLoading || qz.answeredOnScreen || !hasKey ? 'disabled' : ''}>${qz.aiLoading ? '搜尋中…' : (hasKey ? 'AI 聯網搜尋' : 'AI（需先填金鑰）')}</button>
+            <button type="button" class="hub-btn-sm" data-qz-act="google">開 Google 搜尋</button>
+            <button type="button" class="hub-btn-sm" data-qz-act="rescan">重掃題目</button>
+          </div>
+          <div style="font-size:10.5px;color:var(--muted);margin-top:6px">
+            安全設計：小幫手僅高亮推薦選項，預設不代點作答。${cfg.highlightOnGame ? '（遊戲畫面高亮：開）' : '（遊戲畫面高亮：關）'}
+          </div>
+        </div>
+      `}
+    `;
+
+    el.querySelector('[data-qz-act="sync"]')?.addEventListener('click', () => syncQuizCloudBank({ silent: false }));
+    el.querySelector('[data-qz-act="upload"]')?.addEventListener('click', () => uploadQuizPending({ silent: false }));
+    el.querySelector('[data-qz-act="enter"]')?.addEventListener('click', () => enterKnowledgePage());
+    el.querySelector('[data-qz-act="ai"]')?.addEventListener('click', () => runQuizAiSearch({ silent: false }));
+    el.querySelector('[data-qz-act="google"]')?.addEventListener('click', () => openGoogleSearchForQuiz());
+    el.querySelector('[data-qz-act="rescan"]')?.addEventListener('click', () => {
+      qz.lastQueriedKey = '';
+      processKnowledgeDomTick();
+      safeRefreshQuizViews();
+    });
+  }
+
+  function renderQuizBank() {
+    const el = dom.views?.quiz_bank;
+    if (!el) return;
+    const qz = state.quiz;
+    const cfg = settings.quiz;
+    const hasKey = !!(settings.ex.geminiApiKey || '').trim();
+    const localKeys = Object.keys(qz.localBank || {});
+    const cloudKeys = Object.keys(qz.cloudBank || {});
+    const pendingList = qz.pendingQueue || [];
+
+    const allRows = [];
+    const seen = new Set();
+    if (qz.bankSourceFilter === 'all' || qz.bankSourceFilter === 'pending') {
+      pendingList.forEach(item => {
+        if (seen.has(item.key)) return;
+        seen.add(item.key);
+        allRows.push({ q: item.q, a: item.a, tag: '待上傳', cls: 'near' });
+      });
+    }
+    if (qz.bankSourceFilter === 'all' || qz.bankSourceFilter === 'local') {
+      localKeys.forEach(k => {
+        if (seen.has(k)) return;
+        seen.add(k);
+        const v = qz.localBank[k];
+        if (v && v.a) allRows.push({ q: v.q || k, a: v.a, tag: '本機', cls: 'exact' });
+      });
+    }
+    if (qz.bankSourceFilter === 'all' || qz.bankSourceFilter === 'cloud') {
+      cloudKeys.forEach(k => {
+        if (seen.has(k)) return;
+        seen.add(k);
+        const a = qz.cloudBank[k];
+        if (a) {
+          const lq = qz.localBank[k]?.q || k;
+          allRows.push({ q: lq, a, tag: '雲端', cls: '' });
+        }
+      });
+    }
+    const kw = norm(qz.bankFilter).toLowerCase();
+    const filtered = kw
+      ? allRows.filter(r => r.q.toLowerCase().includes(kw) || r.a.toLowerCase().includes(kw))
+      : allRows;
+
+    el.innerHTML = `
+      <div class="hub-card">
+        <div class="hub-section-title" style="margin-bottom:6px">Google 試算表中繼設定（免 PAT 共用）</div>
+        <div style="font-size:10.5px;color:var(--muted);line-height:1.5;margin-bottom:6px">
+          貼上你的 Google Apps Script 網頁應用程式網址（結尾 <code>/exec</code>）。讀取免密碼；若 GAS 有設定 <code>SHARED_PASSCODE</code>，請一併填入下方寫入密碼。
+        </div>
+        <div class="hub-field" style="margin-bottom:6px">
+          <label>試算表中繼網址</label>
+          <input type="url" data-qz-url value="${escapeHtml(cfg.relayUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec" />
+        </div>
+        <div class="hub-field" style="margin-bottom:8px">
+          <label>共用寫入密碼（選填，留空 = 免密碼）</label>
+          <div style="display:flex;gap:5px">
+            <input type="${qz.showPasscode ? 'text' : 'password'}" data-qz-pass value="${escapeHtml(cfg.passcode || '')}" placeholder="若 GAS 未設密碼可留空" style="flex:1" />
+            <button type="button" class="hub-btn-sm" style="flex:none" data-qz-toggle-pw>${qz.showPasscode ? '隱藏' : '顯示'}</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="hub-btn-sm active" data-qz-save-relay>儲存設定</button>
+          <button type="button" class="hub-btn-sm" data-qz-test ${qz.testing ? 'disabled' : ''}>${qz.testing ? '測試中…' : '測試連線'}</button>
+          <button type="button" class="hub-btn-sm" data-qz-sync2 ${qz.syncing ? 'disabled' : ''}>立即同步</button>
+        </div>
+        ${(qz.statusText || qz.error) ? `<div style="font-size:10.5px;margin-top:6px;color:${qz.error ? 'var(--danger)' : 'var(--accent)'}">${escapeHtml(qz.error || qz.statusText)}</div>` : ''}
+      </div>
+
+      <div class="hub-card">
+        <div class="hub-section-title" style="margin-bottom:4px">Gemini 聯網查題金鑰（與交易所共用）</div>
+        <div style="font-size:10.5px;color:var(--muted);line-height:1.5;margin-bottom:6px">
+          狀態：${hasKey ? '<strong style="color:var(--success)">已設定（共用同一組 API Key）</strong>' : '尚未設定（題庫未命中時可改點「開 Google 搜尋」）'}
+        </div>
+        <div style="display:flex;gap:5px">
+          <input type="${qz.showKeyPlain ? 'text' : 'password'}" class="hub-select" style="flex:1;text-align:left;min-width:0" data-qz-gkey value="${escapeHtml(settings.ex.geminiApiKey || '')}" placeholder="選填：貼上 AIza... 共用金鑰" />
+          <button type="button" class="hub-btn-sm" data-qz-toggle-gkey>${qz.showKeyPlain ? '隱' : '顯'}</button>
+          <button type="button" class="hub-btn-sm active" data-qz-save-gkey>存</button>
+        </div>
+      </div>
+
+      <div class="hub-card">
+        <div class="hub-section-title" style="margin-bottom:4px">自動化開關</div>
+        <div class="hub-setting-row">
+          <span>進知識王自動同步雲端</span>
+          <button type="button" class="hub-btn-sm ${cfg.autoSyncOnEnter ? 'active' : ''}" data-qz-tgl="autoSyncOnEnter">${cfg.autoSyncOnEnter ? '開啟' : '關閉'}</button>
+        </div>
+        <div class="hub-setting-row">
+          <span>答完 5 題自動上傳試算表</span>
+          <button type="button" class="hub-btn-sm ${cfg.autoUploadAfterRound ? 'active' : ''}" data-qz-tgl="autoUploadAfterRound">${cfg.autoUploadAfterRound ? '開啟' : '關閉'}</button>
+        </div>
+        <div class="hub-setting-row">
+          <span>未命中自動用 AI 聯網查</span>
+          <button type="button" class="hub-btn-sm ${cfg.autoAiOnMiss ? 'active' : ''}" data-qz-tgl="autoAiOnMiss">${cfg.autoAiOnMiss ? '開啟' : '關閉'}</button>
+        </div>
+        <div class="hub-setting-row">
+          <span>在遊戲選項上高亮推薦</span>
+          <button type="button" class="hub-btn-sm ${cfg.highlightOnGame ? 'active' : ''}" data-qz-tgl="highlightOnGame">${cfg.highlightOnGame ? '開啟' : '關閉'}</button>
+        </div>
+      </div>
+
+      <div class="hub-card">
+        <div class="hub-section-title" style="margin-bottom:6px">備份與批次匯入</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="hub-btn-sm" data-qz-export>匯出 JSON</button>
+          <button type="button" class="hub-btn-sm" data-qz-import>匯入 JSON</button>
+          <button type="button" class="hub-btn-sm active" data-qz-import-cloud ${qz.uploading ? 'disabled' : ''}>全部本機題上傳雲端</button>
+          <button type="button" class="hub-btn-sm danger" data-qz-clear-local>清空本機</button>
+        </div>
+        <input type="file" accept=".json,application/json" style="display:none" data-qz-file-inp />
+      </div>
+
+      <div class="hub-card">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+          <span class="hub-section-title">題庫檢索（共 ${allRows.length} 筆）</span>
+          ${pendingList.length ? `<button type="button" class="hub-btn-sm" data-qz-clear-pending>清待上傳(${pendingList.length})</button>` : ''}
+        </div>
+        <div class="hub-seg" style="margin-bottom:6px" data-qz-src-seg>
+          <button type="button" data-val="all" class="${qz.bankSourceFilter === 'all' ? 'active' : ''}">全部</button>
+          <button type="button" data-val="pending" class="${qz.bankSourceFilter === 'pending' ? 'active' : ''}">待上傳(${pendingList.length})</button>
+          <button type="button" data-val="local" class="${qz.bankSourceFilter === 'local' ? 'active' : ''}">本機(${localKeys.length})</button>
+          <button type="button" data-val="cloud" class="${qz.bankSourceFilter === 'cloud' ? 'active' : ''}">雲端(${cloudKeys.length})</button>
+        </div>
+        <input type="search" class="hub-select" style="width:100%;text-align:left;margin-bottom:8px" data-qz-search value="${escapeHtml(qz.bankFilter || '')}" placeholder="搜尋題目或答案關鍵字…" />
+        ${!filtered.length
+          ? '<div style="font-size:11.5px;color:var(--muted);text-align:center;padding:12px">尚無符合條件的題目紀錄。</div>'
+          : filtered.slice(0, 40).map(r => `
+            <div style="border-bottom:1px solid var(--border);padding:6px 0;font-size:11.5px;line-height:1.45">
+              <div style="display:flex;justify-content:space-between;gap:6px">
+                <span style="flex:1">${escapeHtml(r.q)}</span>
+                <span class="hub-tag ${r.cls}" style="flex:none">${escapeHtml(r.tag)}</span>
+              </div>
+              <div style="color:var(--accent);font-weight:700;margin-top:2px">→ ${escapeHtml(r.a)}</div>
+            </div>
+          `).join('') + (filtered.length > 40 ? `<div style="font-size:10.5px;color:var(--muted);text-align:center;padding-top:6px">僅顯示前 40 筆（共 ${filtered.length} 筆），請用上方搜尋框縮小範圍。</div>` : '')
+        }
+      </div>
+    `;
+
+    el.querySelector('[data-qz-toggle-pw]')?.addEventListener('click', () => {
+      qz.showPasscode = !qz.showPasscode;
+      renderQuizBank();
+    });
+    el.querySelector('[data-qz-save-relay]')?.addEventListener('click', () => {
+      const nextUrl = (el.querySelector('[data-qz-url]')?.value || '').trim();
+      const nextPass = (el.querySelector('[data-qz-pass]')?.value || '').trim();
+      if (nextUrl && !/^https:\/\/script\.(google|googleusercontent)\.com\//i.test(nextUrl)) {
+        qz.error = '網址格式不正確，應為 https://script.google.com/macros/s/.../exec';
+        renderQuizBank();
+        return;
+      }
+      settings.quiz.relayUrl = nextUrl;
+      settings.quiz.passcode = nextPass;
+      saveSettings();
+      qz.error = '';
+      qz.statusText = nextUrl ? '已儲存試算表中繼設定。' : '已清除中繼網址（僅使用本機題庫）。';
+      addLog(`[知識王] ${qz.statusText}`);
+      renderQuizBank();
+      renderQuizLive();
+    });
+    el.querySelector('[data-qz-test]')?.addEventListener('click', () => testQuizRelayPing());
+    el.querySelector('[data-qz-sync2]')?.addEventListener('click', () => syncQuizCloudBank({ silent: false }));
+    el.querySelector('[data-qz-toggle-gkey]')?.addEventListener('click', () => {
+      qz.showKeyPlain = !qz.showKeyPlain;
+      renderQuizBank();
+    });
+    el.querySelector('[data-qz-save-gkey]')?.addEventListener('click', () => {
+      settings.ex.geminiApiKey = (el.querySelector('[data-qz-gkey]')?.value || '').trim();
+      saveSettings();
+      addLog(`[知識王] ${settings.ex.geminiApiKey ? '已儲存共用 Gemini API Key。' : '已清空 Gemini API Key。'}`);
+      renderQuizBank();
+      renderQuizLive();
+    });
+    el.querySelectorAll('[data-qz-tgl]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const k = btn.dataset.qzTgl;
+        settings.quiz[k] = !settings.quiz[k];
+        saveSettings();
+        if (k === 'highlightOnGame') applyQuizOptionHighlight();
+        renderQuizBank();
+        renderQuizLive();
+      });
+    });
+    el.querySelector('[data-qz-export]')?.addEventListener('click', () => exportQuizBankJson());
+    const fileInp = el.querySelector('[data-qz-file-inp]');
+    el.querySelector('[data-qz-import]')?.addEventListener('click', () => fileInp?.click());
+    fileInp?.addEventListener('change', ev => {
+      const f = ev.target.files?.[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => importQuizBankJsonText(String(reader.result || ''));
+      reader.readAsText(f, 'utf-8');
+      ev.target.value = '';
+    });
+    el.querySelector('[data-qz-import-cloud]')?.addEventListener('click', () => uploadAllLocalQuizToCloud());
+    el.querySelector('[data-qz-clear-pending]')?.addEventListener('click', () => {
+      if (!window.confirm('確定清空待上傳佇列嗎？（不會刪除本機題庫）')) return;
+      qz.pendingQueue = [];
+      saveQuizPending();
+      renderQuizBank();
+      renderQuizLive();
+      renderNav();
+    });
+    el.querySelector('[data-qz-clear-local]')?.addEventListener('click', () => {
+      if (!window.confirm('確定清空本機知識王題庫嗎？（不會影響 Google 試算表雲端資料）')) return;
+      qz.localBank = {};
+      qz.capturedKeysThisSession = {};
+      saveQuizLocalBank();
+      renderQuizBank();
+      renderQuizLive();
+      renderNav();
+    });
+    el.querySelectorAll('[data-qz-src-seg] button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        qz.bankSourceFilter = btn.dataset.val;
+        renderQuizBank();
+      });
+    });
+    el.querySelector('[data-qz-search]')?.addEventListener('input', ev => {
+      qz.bankFilter = ev.target.value || '';
+      const pos = ev.target.selectionStart;
+      renderQuizBank();
+      const ref = dom.views?.quiz_bank?.querySelector('[data-qz-search]');
+      if (ref) {
+        ref.focus();
+        try { ref.setSelectionRange(pos, pos); } catch (_) { /* ignore */ }
+      }
+    });
+  }
+
   /* ==========================================================================
    * 9.8 GitHub 自動檢查更新引擎（現況 Raw＋快取優先；CSP/錯誤切換 jsDelivr／GitHub Pages）
    * ========================================================================== */
@@ -9840,7 +11292,7 @@
   }
 
   function isAppBusyForAutoReload() {
-    return !!(state.running || state.ex.running || state.ex.busy || state.ex.syncingOrders || state.ex.entering || state.boss.running || state.boss.busy);
+    return !!(state.running || state.ex.running || state.ex.busy || state.ex.syncingOrders || state.ex.entering || state.boss.running || state.boss.busy || state.quiz.uploading || state.quiz.aiLoading);
   }
 
   function isUpdaterConfigured(cfg = getUpdaterConfig()) {
@@ -10594,7 +12046,7 @@
 
       #${ROOT_ID} .hub-module-bar {
         display: grid;
-        grid-template-columns: repeat(3, 1fr);
+        grid-template-columns: repeat(4, 1fr);
         gap: 5px;
         padding: 8px 10px 6px;
         border-bottom: 1px solid var(--border);
@@ -11186,6 +12638,8 @@
           <div data-view="ex_history" style="display:none"></div>
           <div data-view="boss_dash" style="display:none"></div>
           <div data-view="boss_log" style="display:none"></div>
+          <div data-view="quiz_live" style="display:none"></div>
+          <div data-view="quiz_bank" style="display:none"></div>
 
           <div class="hub-drawer" data-drawer="settings"></div>
           <div class="hub-drawer" data-drawer="logs">
@@ -11241,7 +12695,9 @@
       ex_degen: rootEl.querySelector('[data-view="ex_degen"]'),
       ex_history: rootEl.querySelector('[data-view="ex_history"]'),
       boss_dash: rootEl.querySelector('[data-view="boss_dash"]'),
-      boss_log: rootEl.querySelector('[data-view="boss_log"]')
+      boss_log: rootEl.querySelector('[data-view="boss_log"]'),
+      quiz_live: rootEl.querySelector('[data-view="quiz_live"]'),
+      quiz_bank: rootEl.querySelector('[data-view="quiz_bank"]')
     };
     dom.settingsDrawer = rootEl.querySelector('[data-drawer="settings"]');
     dom.logsDrawer = rootEl.querySelector('[data-drawer="logs"]');
@@ -11388,6 +12844,14 @@
       renderBossLog();
       const bossStale = !state.boss.bossList.length || (Date.now() - (state.boss.syncedAt || 0) > 15000);
       if (bossStale && !state.boss.loading && !state.boss.running && !state.boss.busy) refreshBossStatus(true);
+    } else if (mod === 'quiz') {
+      showPage(settings.quizPage || 'quiz_live');
+      processKnowledgeDomTick();
+      renderQuizLive();
+      renderQuizBank();
+      if (settings.quiz?.autoSyncOnEnter && getQuizRelayUrl()) {
+        syncQuizCloudBank({ silent: true, minGapMs: 60000 });
+      }
     } else {
       const target = PAGE_ORDER.includes(state.page) ? state.page : 'scan';
       showPage(target);
@@ -11400,15 +12864,20 @@
     const isMarket = settings.activeModule === 'market';
     const isEx = settings.activeModule === 'exchange';
     const isBoss = settings.activeModule === 'boss';
+    const isQuiz = settings.activeModule === 'quiz';
+    const quizBusy = state.quiz.aiLoading || state.quiz.uploading || state.quiz.syncing;
     dom.moduleBar.innerHTML = `
       <button type="button" class="hub-mod-btn${isMarket ? ' active' : ''}" data-mod="market">
-        比價系統${state.running ? '<span class="hub-live-dot"></span>' : ''}
+        比價${state.running ? '<span class="hub-live-dot"></span>' : ''}
       </button>
       <button type="button" class="hub-mod-btn${isEx ? ' active' : ''}" data-mod="exchange">
-        交易所${state.ex.running ? '<span class="hub-live-dot"></span>' : ''}
+        交易${state.ex.running ? '<span class="hub-live-dot"></span>' : ''}
       </button>
       <button type="button" class="hub-mod-btn${isBoss ? ' active' : ''}" data-mod="boss">
-        巡邏打王${state.boss.running ? '<span class="hub-live-dot"></span>' : ''}
+        打王${state.boss.running ? '<span class="hub-live-dot"></span>' : ''}
+      </button>
+      <button type="button" class="hub-mod-btn${isQuiz ? ' active' : ''}" data-mod="quiz">
+        知識王${quizBusy ? '<span class="hub-live-dot"></span>' : ''}
       </button>
     `;
     dom.moduleBar.querySelectorAll('[data-mod]').forEach(btn => {
@@ -11423,6 +12892,9 @@
     } else if (BOSS_PAGE_ORDER.includes(page)) {
       settings.bossPage = page;
       saveSettings();
+    } else if (QUIZ_PAGE_ORDER.includes(page)) {
+      settings.quizPage = page;
+      saveSettings();
     }
     state.page = page;
     if (state.drawer) toggleDrawer(null);
@@ -11435,6 +12907,27 @@
   }
 
   function handlePrimaryAction() {
+    if (settings.activeModule === 'quiz') {
+      const qz = state.quiz;
+      if (qz.inQuizRound && !qz.answeredOnScreen && qz.currentQuestion) {
+        if ((settings.ex.geminiApiKey || '').trim()) {
+          runQuizAiSearch({ silent: false });
+        } else {
+          openGoogleSearchForQuiz();
+        }
+        return;
+      }
+      if (!qz.onKnowledgePage) {
+        enterKnowledgePage();
+        return;
+      }
+      if (qz.pendingQueue.length && getQuizRelayUrl()) {
+        uploadQuizPending({ silent: false });
+        return;
+      }
+      syncQuizCloudBank({ silent: false });
+      return;
+    }
     if (settings.activeModule === 'boss') {
       if (state.boss.running || state.boss.busy) return;
       startBossPatrol();
@@ -11475,6 +12968,28 @@
   function renderNav() {
     if (!dom.nav) return;
     dom.nav.innerHTML = '';
+
+    if (settings.activeModule === 'quiz') {
+      QUIZ_PAGE_ORDER.forEach(p => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `hub-tab${state.page === p ? ' active' : ''}`;
+        let badge = '';
+        if (p === 'quiz_live' && state.quiz.pendingQueue.length) badge = `<span class="hub-tab-badge">待傳${state.quiz.pendingQueue.length}</span>`;
+        if (p === 'quiz_bank') {
+          const total = new Set([...Object.keys(state.quiz.localBank || {}), ...Object.keys(state.quiz.cloudBank || {})]).size;
+          if (total) badge = `<span class="hub-tab-badge">${total}</span>`;
+        }
+        btn.innerHTML = `${QUIZ_PAGE_META[p].label}${badge}`;
+        btn.addEventListener('click', () => {
+          showPage(p);
+          if (p === 'quiz_live') renderQuizLive();
+          else renderQuizBank();
+        });
+        dom.nav.appendChild(btn);
+      });
+      return;
+    }
 
     if (settings.activeModule === 'boss') {
       BOSS_PAGE_ORDER.forEach(p => {
@@ -11545,6 +13060,25 @@
     dom.orb?.classList.toggle('running', state.running || state.ex.running || state.boss.running);
     if (dom.charEl) {
       dom.charEl.textContent = state.characterName ? `角色：${state.characterName}` : '尚未同步角色';
+    }
+
+    if (settings.activeModule === 'quiz') {
+      const qz = state.quiz;
+      dom.stopBtn.disabled = true;
+      dom.mainBtn.disabled = qz.aiLoading || qz.uploading || qz.syncing || qz.entering;
+      if (qz.aiLoading) dom.mainBtn.textContent = 'AI 聯網搜尋解答中…';
+      else if (qz.uploading) dom.mainBtn.textContent = '上傳題庫至試算表中…';
+      else if (qz.syncing) dom.mainBtn.textContent = '同步雲端題庫中…';
+      else if (qz.inQuizRound && !qz.answeredOnScreen && qz.currentQuestion) {
+        dom.mainBtn.textContent = (settings.ex.geminiApiKey || '').trim() ? 'AI 聯網查這題' : '開 Google 搜尋這題';
+      } else if (!qz.onKnowledgePage) {
+        dom.mainBtn.textContent = '前往知識王';
+      } else if (qz.pendingQueue.length && getQuizRelayUrl()) {
+        dom.mainBtn.textContent = `上傳待同步題庫（${qz.pendingQueue.length} 題）`;
+      } else {
+        dom.mainBtn.textContent = getQuizRelayUrl() ? '同步雲端題庫' : '設定試算表中繼網址';
+      }
+      return;
     }
 
     if (settings.activeModule === 'boss') {
@@ -12898,6 +14432,10 @@
       localStorage.removeItem(EX_HISTORY_KEY);
       localStorage.removeItem(EX_META_KEY);
       localStorage.removeItem(EX_GAME_HISTORY_KEY);
+      localStorage.removeItem(QUIZ_LOCAL_BANK_KEY);
+      localStorage.removeItem(QUIZ_CLOUD_BANK_KEY);
+      localStorage.removeItem(QUIZ_PENDING_KEY);
+      localStorage.removeItem(QUIZ_META_KEY);
       Object.assign(settings, defaultSettings());
       state.ex.history = [];
       state.ex.simPositions = {};
@@ -12909,6 +14447,13 @@
       state.boss.savedParty = null;
       state.boss.history = [];
       state.boss.bossList = [];
+      state.quiz.localBank = {};
+      state.quiz.cloudBank = {};
+      state.quiz.pendingQueue = [];
+      state.quiz.meta = { cloudUpdatedAt: '', lastSyncAt: 0, lastUploadAt: 0, cloudCount: 0 };
+      state.quiz.capturedKeysThisSession = {};
+      state.quiz.currentAnswerInfo = null;
+      clearQuizOptionHighlights();
       state.pending = null;
       state.results = [];
       state.listSel = {};
@@ -14362,6 +15907,8 @@
     renderExchangeHistory();
     renderBossDash();
     renderBossLog();
+    renderQuizLive();
+    renderQuizBank();
     updateFooterUI();
   }
 
@@ -14381,12 +15928,14 @@
 
     try { loadExHistory(); } catch (_) { /* ignore */ }
     try { loadBossStorage(); } catch (_) { /* ignore */ }
+    try { loadQuizStorage(); } catch (_) { /* ignore */ }
 
     try {
       buildUI();
       showPage(
         settings.activeModule === 'exchange' ? (settings.exPage || 'ex_dash')
         : settings.activeModule === 'boss' ? (settings.bossPage || 'boss_dash')
+        : settings.activeModule === 'quiz' ? (settings.quizPage || 'quiz_live')
         : 'scan'
       );
       window.__szgMarketHubMounted = !!document.getElementById(ROOT_ID);
@@ -14408,6 +15957,10 @@
 
     if (settings.activeModule === 'boss') {
       setTimeout(() => refreshBossStatus(true), 800);
+    }
+    try { startQuizWatcher(); } catch (_) { /* ignore */ }
+    if (settings.activeModule === 'quiz' && settings.quiz?.autoSyncOnEnter && getQuizRelayUrl()) {
+      setTimeout(() => syncQuizCloudBank({ silent: true, minGapMs: 30000 }), 900);
     }
     try { startExQuoteTicker(); } catch (_) { /* ignore */ }
     try { restoreSession(); } catch (_) { /* ignore */ }
@@ -14464,6 +16017,7 @@
             showPage(
               settings.activeModule === 'exchange' ? (settings.exPage || 'ex_dash')
               : settings.activeModule === 'boss' ? (settings.bossPage || 'boss_dash')
+              : settings.activeModule === 'quiz' ? (settings.quizPage || 'quiz_live')
               : (PAGE_ORDER.includes(state.page) ? state.page : 'scan')
             );
             window.__szgMarketHubMounted = !!document.getElementById(ROOT_ID);
