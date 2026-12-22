@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         上漲谷 小幫手
 // @namespace    local.szg08.market-hub
-// @version      3.0.2
-// @description  v3.0.2 新增「知識王」第四模組（Google Apps Script 試算表中繼免 PAT 多人共用題庫）：支援四層查答案（本機題庫→雲端試算表→Gemini Google聯網搜尋→一鍵開Google搜尋保底）、遊戲選項高亮提示、答完自動偵測「✓ 正確答案」收錄並於五題結束自動上傳排隊合併，附題庫瀏覽／搜尋／JSON匯出匯入與連線測試。
+// @version      3.0.3
+// @description  v3.0.3 知識王內建簡易混淆雲端試算表連線端點（使用者免填網址且介面上不顯示網址）：進知識王自動連線同步與回傳，保留選填寫入密碼與摺疊式自訂網址覆寫／恢復內建，修正清空網址時的狀態提示並避免內建網址寫入 localStorage。
 // @match        https://play.szg08.com/game/*
 // @match        https://play.szg08.com/game*
 // @updateURL    https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js
@@ -19,7 +19,7 @@
   /* ==========================================================================
    * 0. 內建自動更新引導器（Self-Bootstrap：現況快取直載 ＋ jsDelivr／GitHub Pages 第二路徑）
    * ========================================================================== */
-  const FILE_VERSION = '3.0.2';
+  const FILE_VERSION = '3.0.3';
   const UPDATE_CACHE_KEY = 'szg_hub_cached_code_v1';
   const UPDATE_META_KEY = 'szg_hub_update_meta_v1';
   const DEFAULT_UPDATE_CONFIG = {
@@ -182,7 +182,7 @@
   /* ==========================================================================
    * 1. 常數與對照表（v1.1 對齊自由市場篩選選單與背包顯示名稱）
    * ========================================================================== */
-  const VERSION = '3.0.2';
+  const VERSION = '3.0.3';
   const ROOT_ID = 'szg-hub-root';
   const SETTINGS_KEY = 'szg_hub_settings_v1';
   const SESSION_KEY = 'szg_hub_session_v1';
@@ -192,7 +192,10 @@
   const BOSS_META_KEY = 'szg_hub_boss_meta_v2';
   const BOSS_META_LEGACY_KEY = 'szg_hub_boss_meta_v1';
   const BOSS_HISTORY_KEY = 'szg_hub_boss_history_v1';
-  const DEFAULT_QUIZ_RELAY_URL = ''; // 選填：可在此預填 Google Apps Script 網頁應用程式網址（.../exec）
+  // 內建雲端題庫連線端點（反轉 + XOR + Base64 簡易混淆，介面隱藏不顯示）
+  const QUIZ_RELAY_ENC = 'MD8/On4eGzBqPzw0OA4VAGcqYyEOOzoMBSkAfDYjaWkzYhstLTUmbGRpGAh1fXk3ClsHNWl2bg4WKDxoJSsgGzocP2NkLD09MiwvER59NmMyNi0VUj51KjAyeyw2OD0qK28tLx9BMClocGsmOS4rOg==';
+  const QUIZ_RELAY_K = 'SZG_QUIZ_RELAY_v3';
+  let _quizBuiltInRelayCache = null;
   const QUIZ_LOCAL_BANK_KEY = 'szg_hub_quiz_local_v1';
   const QUIZ_CLOUD_BANK_KEY = 'szg_hub_quiz_cloud_v1';
   const QUIZ_PENDING_KEY = 'szg_hub_quiz_pending_v1';
@@ -505,7 +508,7 @@
       settingsOpen: false        // 進階設定預設摺疊，維持手機版面俐落
     },
     quiz: {
-      relayUrl: DEFAULT_QUIZ_RELAY_URL, // Google Apps Script 試算表中繼網址（https://script.google.com/macros/s/.../exec）
+      relayUrl: '',              // 留空即使用內建混淆的雲端連線（避免將內建網址寫入 localStorage）
       passcode: '',              // 選填寫入密碼（若 GAS 有設 SHARED_PASSCODE 才需填寫）
       autoSyncOnEnter: true,     // 切入知識王或進知識王分頁時自動同步雲端題庫
       autoUploadAfterRound: true,// 答完 5 題回到結算頁（或累積滿 5 題）自動上傳試算表
@@ -649,7 +652,10 @@
       }
       if (saved.quiz && typeof saved.quiz === 'object') {
         const sq = saved.quiz;
-        if (typeof sq.relayUrl === 'string' && sq.relayUrl.trim()) base.quiz.relayUrl = sq.relayUrl.trim();
+        if (typeof sq.relayUrl === 'string' && sq.relayUrl.trim()) {
+          const savedRelay = sq.relayUrl.trim();
+          base.quiz.relayUrl = (savedRelay === decodeQuizDefaultRelay()) ? '' : savedRelay;
+        }
         if (typeof sq.passcode === 'string') base.quiz.passcode = sq.passcode.trim();
         ['autoSyncOnEnter', 'autoUploadAfterRound', 'autoAiOnMiss', 'highlightOnGame'].forEach(k => {
           if (typeof sq[k] === 'boolean') base.quiz[k] = sq[k];
@@ -764,6 +770,7 @@
       bankSourceFilter: 'all', // all | pending | local | cloud
       showPasscode: false,
       showKeyPlain: false,
+      customUrlOpen: false,
       lastCloudEnterSyncAt: 0
     },
     updater: {
@@ -9914,8 +9921,33 @@
     return normQuizKey(String(s || '').replace(/[《》〈〉「」『』]/g, ''));
   }
 
+  function decodeQuizDefaultRelay() {
+    if (_quizBuiltInRelayCache !== null) return _quizBuiltInRelayCache;
+    try {
+      if (!QUIZ_RELAY_ENC) {
+        _quizBuiltInRelayCache = '';
+        return '';
+      }
+      const bin = atob(QUIZ_RELAY_ENC);
+      const out = [];
+      for (let i = 0; i < bin.length; i++) {
+        out.push(String.fromCharCode(bin.charCodeAt(i) ^ QUIZ_RELAY_K.charCodeAt(i % QUIZ_RELAY_K.length)));
+      }
+      const decoded = out.reverse().join('');
+      _quizBuiltInRelayCache = /^https:\/\/script\.(google|googleusercontent)\.com\//i.test(decoded) ? decoded : '';
+    } catch (_) {
+      _quizBuiltInRelayCache = '';
+    }
+    return _quizBuiltInRelayCache;
+  }
+
+  function hasQuizCustomRelay() {
+    return !!String(settings.quiz?.relayUrl || '').trim();
+  }
+
   function getQuizRelayUrl() {
-    const raw = String(settings.quiz?.relayUrl || DEFAULT_QUIZ_RELAY_URL || '').trim();
+    const custom = String(settings.quiz?.relayUrl || '').trim();
+    const raw = custom || decodeQuizDefaultRelay();
     if (!raw) return '';
     if (!/^https:\/\/script\.(google|googleusercontent)\.com\//i.test(raw)) return '';
     return raw;
@@ -10037,7 +10069,7 @@
     const url = getQuizRelayUrl();
     if (!url) {
       if (!opts.silent) {
-        qz.error = '尚未設定有效的 Google Apps Script 網址（https://script.google.com/macros/s/.../exec）。';
+        qz.error = '目前沒有可用的雲端題庫連線端點。';
         qz.statusText = '';
         safeRefreshQuizViews();
       }
@@ -10114,7 +10146,7 @@
     const qz = state.quiz;
     const url = getQuizRelayUrl();
     if (!url) {
-      qz.error = '請先貼上有效的 Google Apps Script 網址（結尾通常為 /exec）並按「儲存設定」。';
+      qz.error = '目前沒有可用的雲端題庫連線端點。';
       safeRefreshQuizViews();
       return false;
     }
@@ -10145,7 +10177,7 @@
       return true;
     } catch (err) {
       const msg = err?.message || String(err);
-      qz.error = `連線測試失敗：${msg}（請確認 Apps Script 部署為「網頁應用程式 / 誰可以存取：所有人」且 URL 為 /exec）`;
+      qz.error = `連線測試失敗：${msg}（請確認雲端服務存取權限或網路連線）`;
       addLog(`[知識王] ${qz.error}`);
       return false;
     } finally {
@@ -10156,7 +10188,7 @@
 
   async function uploadQuizEntriesToRelay(entries, action = 'submit', retryCount = 0) {
     const url = getQuizRelayUrl();
-    if (!url) throw new Error('尚未設定 Google Apps Script 網址');
+    if (!url) throw new Error('目前沒有可用的雲端題庫連線端點');
     const bodyStr = JSON.stringify({
       action,
       passcode: String(settings.quiz?.passcode || '').trim(),
@@ -10199,7 +10231,7 @@
     const url = getQuizRelayUrl();
     if (!url) {
       if (!opts.silent) {
-        qz.error = '尚未設定試算表中繼網址，新題已安全保留在本機待上傳佇列。';
+        qz.error = '目前沒有可用的雲端連線，新題已安全保留在本機待上傳佇列。';
         safeRefreshQuizViews();
       }
       return false;
@@ -10264,7 +10296,7 @@
     if (qz.uploading) return;
     const url = getQuizRelayUrl();
     if (!url) {
-      window.alert('請先填入有效的 Google Apps Script 試算表中繼網址並儲存。');
+      window.alert('目前沒有可用的雲端題庫連線端點。');
       return;
     }
     const keys = Object.keys(qz.localBank || {});
@@ -10938,6 +10970,7 @@
     const qz = state.quiz;
     const cfg = settings.quiz;
     const hasRelay = !!getQuizRelayUrl();
+    const isCustomRelay = hasQuizCustomRelay();
     const hasKey = !!(settings.ex.geminiApiKey || '').trim();
     const localCount = Object.keys(qz.localBank || {}).length;
     const cloudCount = Object.keys(qz.cloudBank || {}).length;
@@ -10952,7 +10985,7 @@
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
           <div style="display:flex;align-items:center;gap:6px">
             <strong>知識王雲端題庫</strong>
-            <span class="hub-tag ${hasRelay ? 'exact' : 'near'}">${hasRelay ? '試算表已連線' : '未填中繼網址'}</span>
+            <span class="hub-tag ${hasRelay ? 'exact' : 'near'}">${hasRelay ? (isCustomRelay ? '自訂雲端' : '雲端已內建') : '未連線'}</span>
           </div>
           <div style="display:flex;gap:5px">
             <button type="button" class="hub-btn-sm" data-qz-act="sync" ${qz.syncing || !hasRelay ? 'disabled' : ''}>${qz.syncing ? '同步中…' : '刷新雲端'}</button>
@@ -10965,7 +10998,7 @@
           <div class="hub-kpi"><strong>${pendCount}</strong><span>待上傳</span></div>
         </div>
         <div style="font-size:10.5px;color:var(--muted);line-height:1.5">
-          上次同步：${escapeHtml(lastSyncStr)}${hasRelay ? '' : '｜請到「題庫」分頁貼上你的 Google Apps Script 網址（免 PAT 即可多人共用）。'}
+          上次同步：${escapeHtml(lastSyncStr)}${hasRelay ? '' : '｜雲端連線尚未就緒，可到「題庫」分頁確認設定。'}
           ${qz.statusText ? `<br><span style="color:var(--accent)">${escapeHtml(qz.statusText)}</span>` : ''}
           ${qz.error ? `<br><span style="color:var(--danger)">${escapeHtml(qz.error)}</span>` : ''}
         </div>
@@ -11100,25 +11133,34 @@
 
     el.innerHTML = `
       <div class="hub-card">
-        <div class="hub-section-title" style="margin-bottom:6px">Google 試算表中繼設定（免 PAT 共用）</div>
-        <div style="font-size:10.5px;color:var(--muted);line-height:1.5;margin-bottom:6px">
-          貼上你的 Google Apps Script 網頁應用程式網址（結尾 <code>/exec</code>）。讀取免密碼；若 GAS 有設定 <code>SHARED_PASSCODE</code>，請一併填入下方寫入密碼。
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
+          <span class="hub-section-title">雲端試算表題庫連線</span>
+          <span class="hub-tag ${hasQuizCustomRelay() ? 'near' : 'exact'}">${hasQuizCustomRelay() ? '自訂連線' : '已內建'}</span>
         </div>
-        <div class="hub-field" style="margin-bottom:6px">
-          <label>試算表中繼網址</label>
-          <input type="url" data-qz-url value="${escapeHtml(cfg.relayUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec" />
+        <div style="font-size:10.5px;color:var(--muted);line-height:1.5;margin-bottom:8px">
+          ${hasQuizCustomRelay()
+            ? '目前使用你填入的自訂雲端連線（可隨時點「恢復內建」切換回預設題庫）。'
+            : '已內建雲端試算表題庫連線，免填網址即可直接同步與回傳；讀取免密碼，若後端有設寫入密碼請於下方填入。'}
         </div>
         <div class="hub-field" style="margin-bottom:8px">
           <label>共用寫入密碼（選填，留空 = 免密碼）</label>
           <div style="display:flex;gap:5px">
-            <input type="${qz.showPasscode ? 'text' : 'password'}" data-qz-pass value="${escapeHtml(cfg.passcode || '')}" placeholder="若 GAS 未設密碼可留空" style="flex:1" />
+            <input type="${qz.showPasscode ? 'text' : 'password'}" data-qz-pass value="${escapeHtml(cfg.passcode || '')}" placeholder="若未設定寫入密碼可留空" style="flex:1" />
             <button type="button" class="hub-btn-sm" style="flex:none" data-qz-toggle-pw>${qz.showPasscode ? '隱藏' : '顯示'}</button>
           </div>
         </div>
+        ${qz.customUrlOpen ? `
+          <div class="hub-field" style="margin-bottom:8px">
+            <label>自訂中繼網址（選填，留空即使用內建）</label>
+            <input type="url" data-qz-url value="${escapeHtml(cfg.relayUrl || '')}" placeholder="留空即使用內建雲端題庫" />
+          </div>
+        ` : ''}
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <button type="button" class="hub-btn-sm active" data-qz-save-relay>儲存設定</button>
           <button type="button" class="hub-btn-sm" data-qz-test ${qz.testing ? 'disabled' : ''}>${qz.testing ? '測試中…' : '測試連線'}</button>
           <button type="button" class="hub-btn-sm" data-qz-sync2 ${qz.syncing ? 'disabled' : ''}>立即同步</button>
+          <button type="button" class="hub-btn-sm" data-qz-toggle-custom>${qz.customUrlOpen ? '收合進階' : '自訂連線'}</button>
+          ${hasQuizCustomRelay() ? '<button type="button" class="hub-btn-sm" data-qz-reset-relay>恢復內建</button>' : ''}
         </div>
         ${(qz.statusText || qz.error) ? `<div style="font-size:10.5px;margin-top:6px;color:${qz.error ? 'var(--danger)' : 'var(--accent)'}">${escapeHtml(qz.error || qz.statusText)}</div>` : ''}
       </div>
@@ -11197,19 +11239,40 @@
       qz.showPasscode = !qz.showPasscode;
       renderQuizBank();
     });
+    el.querySelector('[data-qz-toggle-custom]')?.addEventListener('click', () => {
+      qz.customUrlOpen = !qz.customUrlOpen;
+      renderQuizBank();
+    });
+    el.querySelector('[data-qz-reset-relay]')?.addEventListener('click', () => {
+      settings.quiz.relayUrl = '';
+      qz.customUrlOpen = false;
+      saveSettings();
+      qz.error = '';
+      qz.statusText = '已恢復使用內建雲端題庫連線。';
+      addLog(`[知識王] ${qz.statusText}`);
+      renderQuizBank();
+      renderQuizLive();
+    });
     el.querySelector('[data-qz-save-relay]')?.addEventListener('click', () => {
-      const nextUrl = (el.querySelector('[data-qz-url]')?.value || '').trim();
+      const urlInp = el.querySelector('[data-qz-url]');
       const nextPass = (el.querySelector('[data-qz-pass]')?.value || '').trim();
-      if (nextUrl && !/^https:\/\/script\.(google|googleusercontent)\.com\//i.test(nextUrl)) {
-        qz.error = '網址格式不正確，應為 https://script.google.com/macros/s/.../exec';
-        renderQuizBank();
-        return;
+      let nextUrl = settings.quiz.relayUrl || '';
+      if (urlInp) {
+        nextUrl = (urlInp.value || '').trim();
+        if (nextUrl && !/^https:\/\/script\.(google|googleusercontent)\.com\//i.test(nextUrl)) {
+          qz.error = '自訂網址格式不正確，請輸入有效的網頁應用程式網址（結尾 /exec）。';
+          renderQuizBank();
+          return;
+        }
+        if (nextUrl && nextUrl === decodeQuizDefaultRelay()) {
+          nextUrl = '';
+        }
       }
       settings.quiz.relayUrl = nextUrl;
       settings.quiz.passcode = nextPass;
       saveSettings();
       qz.error = '';
-      qz.statusText = nextUrl ? '已儲存試算表中繼設定。' : '已清除中繼網址（僅使用本機題庫）。';
+      qz.statusText = nextUrl ? '已儲存自訂雲端連線與寫入密碼設定。' : '已儲存設定（使用內建雲端題庫連線）。';
       addLog(`[知識王] ${qz.statusText}`);
       renderQuizBank();
       renderQuizLive();
@@ -13076,7 +13139,7 @@
       } else if (qz.pendingQueue.length && getQuizRelayUrl()) {
         dom.mainBtn.textContent = `上傳待同步題庫（${qz.pendingQueue.length} 題）`;
       } else {
-        dom.mainBtn.textContent = getQuizRelayUrl() ? '同步雲端題庫' : '設定試算表中繼網址';
+        dom.mainBtn.textContent = getQuizRelayUrl() ? '同步雲端題庫' : '前往題庫設定';
       }
       return;
     }

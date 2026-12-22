@@ -1,6 +1,6 @@
 {
-  "version": "3.0.2",
-  "note": "新增「知識王」模組（GAS 試算表中繼免 PAT 多人共用）：本機題庫→雲端試算表→Gemini Google聯網搜尋→Google搜尋保底四層查答案、選項高亮、答完自動抓正解並於5題結束自動上傳排隊合併",
+  "version": "3.0.3",
+  "note": "知識王內建簡易混淆雲端試算表連線（免填網址、介面隱藏不顯示）；保留寫入密碼與摺疊式自訂連線／恢復內建，並避免內建網址寫入 localStorage",
   "url": "https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js",
   "cdnUrl": "https://cdn.jsdelivr.net/gh/lilchickennn/SZG_Assistant@main/szg-helper.user.js",
   "pagesUrl": "https://lilchickennn.github.io/SZG_Assistant/szg-helper.user.js"
