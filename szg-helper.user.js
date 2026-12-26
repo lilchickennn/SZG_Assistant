@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         上漲谷 小幫手
 // @namespace    local.szg08.market-hub
-// @version      3.0.5
-// @description  v3.0.5 交易所分析與掛單全面調校：新增獨立「掛單距離（貼近快成交／標準波段／深水接針）」收緊過夜進場帶並加入局部波段轉折點與均線回測權重；升級為市場體制自適應多因子模型（ADX/DI體制辨識、OBV量能、RSI背離、影線拒絕、波動壓縮、BTC領漲領跌連動及選填OI/多空比）；修正止盈過高易拉回止損問題，新增 TP1穩健鎖利／TP2波段延伸雙目標、保本上移提醒、打平需勝率與成交機率評估。
+// @version      3.0.6
+// @description  v3.0.6 修復推薦計畫委託因 btcCtx 變數拼錯觸發備援並導致 BTC 重複顯示之錯誤、分離網路抓取與運算例外處理並在備援前清空陣列；統一「即時買賣建議」與「推薦計畫委託」為 0～100 推薦評分標準（接近 100 越建議、接近 0 越不建議，買多買空皆適用）；精簡「風險偏好（槓桿倍數）」標題並補齊分析週期／掛單距離／預設止盈目標的白話說明。
 // @match        https://play.szg08.com/game/*
 // @match        https://play.szg08.com/game*
 // @updateURL    https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js
@@ -19,7 +19,7 @@
   /* ==========================================================================
    * 0. 內建自動更新引導器（Self-Bootstrap：現況快取直載 ＋ jsDelivr／GitHub Pages 第二路徑）
    * ========================================================================== */
-  const FILE_VERSION = '3.0.5';
+  const FILE_VERSION = '3.0.6';
   const UPDATE_CACHE_KEY = 'szg_hub_cached_code_v1';
   const UPDATE_META_KEY = 'szg_hub_update_meta_v1';
   const DEFAULT_UPDATE_CONFIG = {
@@ -182,7 +182,7 @@
   /* ==========================================================================
    * 1. 常數與對照表（v1.1 對齊自由市場篩選選單與背包顯示名稱）
    * ========================================================================== */
-  const VERSION = '3.0.5';
+  const VERSION = '3.0.6';
   const ROOT_ID = 'szg-hub-root';
   const SETTINGS_KEY = 'szg_hub_settings_v1';
   const SESSION_KEY = 'szg_hub_session_v1';
@@ -5850,6 +5850,17 @@
     return map;
   }
 
+  // 統一 0～100 推薦評分標準：接近 100 = 越建議操作（買多／買空皆同）；接近 0 = 越不建議／觀望
+  function calcUnifiedSpotScore(dirScore, triggerThr = 14) {
+    const d = Number.isFinite(dirScore) ? dirScore : 50;
+    const thr = Math.max(10, Number(triggerThr) || 14);
+    const strength = Math.abs(d - 50);
+    if (strength < thr) {
+      return Math.max(10, Math.min(58, Math.round(20 + (strength / thr) * 38)));
+    }
+    return Math.max(65, Math.min(98, Math.round(65 + ((strength - thr) / Math.max(1, 45 - thr)) * 33)));
+  }
+
   function analyzeSymbolFromCandles(symbol, candles, htfCandles, gamePrice, riskCfg, sourceName, opts = {}) {
     const ticker = symbol.replace(/USDT$/i, '');
     const tfMode = opts.tfMode || settings.ex.analysisTimeframe || '1h';
@@ -5992,24 +6003,26 @@
       else if (fundingPct <= -0.025) pts += 3;
     }
 
-    // 8. BTC 領頭羊連動校正（僅針對 ETH / SOL）
+    // 8. BTC 領頭羊連動校正（僅針對 ETH / SOL，使用內部方向分數 dirScore）
     if (btcCtx && symbol !== 'BTCUSDT') {
-      if (btcCtx.regime === 'trend' && btcCtx.score >= 66) pts += 4;
-      else if (btcCtx.regime === 'trend' && btcCtx.score <= 34) pts -= 4;
+      const btcDir = Number.isFinite(btcCtx.dirScore) ? btcCtx.dirScore : 50;
+      if (btcCtx.regime === 'trend' && btcDir >= 66) pts += 4;
+      else if (btcCtx.regime === 'trend' && btcDir <= 34) pts -= 4;
     }
 
-    const score = Math.max(5, Math.min(95, Math.round(50 + pts)));
+    const dirScore = Math.max(5, Math.min(95, Math.round(50 + pts)));
     let action = 'wait';
     let actionLabel = '暫時觀望';
     const triggerThr = isRange ? 15 : 14;
-    if (score >= 50 + triggerThr) {
+    if (dirScore >= 50 + triggerThr) {
       action = 'long';
-      actionLabel = score >= 76 ? '強烈建議買多' : '建議買多';
-    } else if (score <= 50 - triggerThr) {
+      actionLabel = dirScore >= 76 ? '強烈建議買多' : '建議買多';
+    } else if (dirScore <= 50 - triggerThr) {
       action = 'short';
-      actionLabel = score <= 24 ? '強烈建議買空' : '建議買空';
+      actionLabel = dirScore <= 24 ? '強烈建議買空' : '建議買空';
     }
-    const confidence = Math.min(95, Math.round(50 + Math.abs(score - 50) * 1.05));
+    const score = calcUnifiedSpotScore(dirScore, triggerThr);
+    const confidence = score;
 
     if (action === 'wait') {
       reasons.length = 0;
@@ -6041,13 +6054,14 @@
     // 動態槓桿（依標準化波動率＋訊號強度，並自動避開強平距離）
     let leverage = riskCfg.baseLev;
     let levReason = '常規波動';
-    if (normAtrPct <= levFullAtr && Math.abs(score - 50) >= 18) {
+    const dirStrength = Math.abs(dirScore - 50);
+    if (normAtrPct <= levFullAtr && dirStrength >= 18) {
       leverage = riskCfg.maxLev;
       levReason = '強訊號低波動';
     } else if (normAtrPct >= levDropAtr) {
       leverage = 5;
       levReason = `高波動降槓桿 (ATR ${atrPct.toFixed(1)}%)`;
-    } else if (riskCfg.maxLev > riskCfg.baseLev && Math.abs(score - 50) < 18) {
+    } else if (riskCfg.maxLev > riskCfg.baseLev && dirStrength < 18) {
       levReason = '訊號中等・保底';
     }
     if (!EX_LEVERAGES.includes(leverage)) leverage = 5;
@@ -6095,6 +6109,7 @@
       price,
       change24h: changePct,
       score,
+      dirScore,
       confidence,
       action,
       actionLabel,
@@ -6146,28 +6161,29 @@
     const price = domInfo?.price || 0;
     const chgText = domInfo?.changeText || '';
     const chgNum = parseNumber(chgText.replace('−', '-')) ?? 0;
-    let score = 50;
+    let dirScore = 50;
     const reasons = [];
 
     if (chgNum >= 2.2 && chgNum <= 7.5) {
-      score = 68;
+      dirScore = 68;
       reasons.push(`24h 漲勢明顯（${chgText || `+${chgNum}%`}），短線偏多但請設好止損`);
     } else if (chgNum > 7.5) {
-      score = 45;
+      dirScore = 45;
       reasons.push(`24h 漲幅過大（${chgText}），追高風險高，建議觀望等拉回`);
     } else if (chgNum <= -2.2 && chgNum >= -7.5) {
-      score = 32;
+      dirScore = 32;
       reasons.push(`24h 賣壓偏重（${chgText || `${chgNum}%`}），短線偏空整理`);
     } else if (chgNum < -7.5) {
-      score = 65;
+      dirScore = 65;
       reasons.push(`24h 跌幅較深（${chgText}），留意超跌反彈機會`);
     } else {
-      score = 50;
+      dirScore = 50;
       reasons.push('24h 漲跌幅平緩，目前偏震盪整理，建議先觀望');
     }
 
-    const action = score >= 64 ? 'long' : score <= 36 ? 'short' : 'wait';
+    const action = dirScore >= 64 ? 'long' : dirScore <= 36 ? 'short' : 'wait';
     const actionLabel = action === 'long' ? '建議買多' : action === 'short' ? '建議買空' : '暫時觀望';
+    const score = calcUnifiedSpotScore(dirScore, 14);
     const leverage = riskCfg.baseLev;
     const slPct = riskCfg.label === '保守' ? 10 : riskCfg.label === '穩健' ? 12 : 15;
     const tpPct = Math.round(slPct * riskCfg.rr);
@@ -6175,8 +6191,8 @@
     const slPrice = price ? (action === 'short' ? price * (1 + slPct / (leverage * 100)) : price * (1 - slPct / (leverage * 100))) : 0;
 
     return {
-      symbol, ticker, price, change24h: chgNum, score,
-      confidence: Math.min(80, Math.round(50 + Math.abs(score - 50) * 0.9)),
+      symbol, ticker, price, change24h: chgNum, score, dirScore,
+      confidence: score,
       action, actionLabel,
       reasonLines: reasons,
       leverage, tpPct, slPct, tpPrice, slPrice,
@@ -6197,7 +6213,7 @@
         riskCfg.maxTotalPct,
         actionable.length * riskCfg.singleCapPct
       );
-      const weights = actionable.map(it => Math.max(10, Math.abs(it.score - 50)));
+      const weights = actionable.map(it => Math.max(10, (Number(it.score) || 50) - 45));
       const weightSum = weights.reduce((s, w) => s + w, 0);
 
       actionable.forEach((it, idx) => {
@@ -6241,10 +6257,10 @@
       }
     });
 
-    // 依訊號強弱排序（有方向且分數越明確排越前面）
+    // 依統一推薦評分排序（越接近 100 排越前面）
     items.sort((a, b) => {
       if ((a.action !== 'wait') !== (b.action !== 'wait')) return a.action !== 'wait' ? -1 : 1;
-      return Math.abs(b.score - 50) - Math.abs(a.score - 50);
+      return (Number(b.score) || 0) - (Number(a.score) || 0);
     });
 
     return {
@@ -6526,7 +6542,7 @@
     return safeLev;
   }
 
-  function computePlannedOrdersForSymbol(symbol, baseCandles, htfCandles, gamePrice, riskCfg, macro, tfMode = '1h', spotScore = null, entryStyle = 'close', btcContext = null) {
+  function computePlannedOrdersForSymbol(symbol, baseCandles, htfCandles, gamePrice, riskCfg, macro, tfMode = '1h', spotDirScore = null, entryStyle = 'close', btcContext = null) {
     const ticker = symbol.replace(/USDT$/i, '');
     const tfCfg = getPlanTfProfile(tfMode, entryStyle);
     const activeTpMode = settings.ex.planTpMode === 'tp2' ? 'tp2' : 'tp1';
@@ -6885,9 +6901,10 @@
       let sTrend = isRange ? 18 : (alignedHtf ? 22 : againstHtf ? 5 : 13);
       if (isTrend && alignedDI) sTrend += 3;
       else if (isTrend && !alignedDI) sTrend -= 2;
-      if (btcCtx && symbol !== 'BTCUSDT') {
-        const btcSupports = (isShort && btcCtx.score <= 42) || (!isShort && btcCtx.score >= 58);
-        const btcOpposes = (isShort && btcCtx.score >= 66) || (!isShort && btcCtx.score <= 34);
+      if (btcContext && symbol !== 'BTCUSDT') {
+        const btcDir = Number.isFinite(btcContext.dirScore) ? btcContext.dirScore : 50;
+        const btcSupports = (isShort && btcDir <= 42) || (!isShort && btcDir >= 58);
+        const btcOpposes = (isShort && btcDir >= 66) || (!isShort && btcDir <= 34);
         if (btcSupports) sTrend += 2;
         else if (btcOpposes) sTrend -= 3;
       }
@@ -6922,9 +6939,9 @@
 
       // 5) TP 品質、量能背離與即時動能確認 (0~16)
       let sQual = realRr1 >= 1.25 ? 8 : realRr1 >= 1.05 ? 6 : 3;
-      if (spotScore != null && Number.isFinite(spotScore)) {
-        const spotAligned = (isShort && spotScore <= 42) || (!isShort && spotScore >= 58);
-        const spotOpposite = (isShort && spotScore >= 66) || (!isShort && spotScore <= 34);
+      if (spotDirScore != null && Number.isFinite(spotDirScore)) {
+        const spotAligned = (isShort && spotDirScore <= 42) || (!isShort && spotDirScore >= 58);
+        const spotOpposite = (isShort && spotDirScore >= 66) || (!isShort && spotDirScore <= 34);
         sQual += spotAligned ? 4 : spotOpposite ? 0 : 2;
       } else {
         sQual += 2;
@@ -7308,6 +7325,7 @@
     const riskLabel = EX_RISK_PROFILES[settings.ex.riskProfile]?.label || '穩健';
     const lines = [
       `【交易所三幣量化報告 v${VERSION}】週期：${settings.ex.analysisTimeframe}｜掛單距離：${settings.ex.planEntryStyle === 'deep' ? '深水接針' : settings.ex.planEntryStyle === 'balanced' ? '標準波段' : '貼近快成交'}｜預設止盈：${settings.ex.planTpMode === 'tp2' ? 'TP2波段' : 'TP1鎖利'}｜風險偏好：${riskLabel}｜資料源：${an.sourceLabel}`,
+      `評分統一標準：0～100（越接近 100 越建議操作，買多／買空皆同；越接近 0 越不建議／觀望）`,
       `可用餘額：${formatNumber(an.balanceSnapshot)} 楓幣｜即時建議總投入：${formatNumber(an.totalAllocated)} 楓幣｜保留備用金：${formatNumber(an.reserveCash)} 楓幣`
     ];
     if (an.macro.fngValue != null || an.macro.avgFundingPct != null) {
@@ -7321,7 +7339,7 @@
     if (an.items.length) {
       lines.push('=== A1. 現價即時建議 ===');
       an.items.forEach(it => {
-        lines.push(`■ ${it.ticker}（現價 ${formatExPrice(it.price)}）→ ${it.actionLabel}（評分 ${it.score}/100，信心 ${it.confidence}%）`);
+        lines.push(`■ ${it.ticker}（現價 ${formatExPrice(it.price)}）→ ${it.actionLabel}（推薦評分 ${it.score}/100）`);
         if (it.action !== 'wait') {
           const fm = calcFeeMeta(it.margin || calcOrderMargin(), it.leverage, it.tpPct, it.slPct);
           lines.push(`  建議投入：${formatNumber(it.margin)} 楓幣（佔比 ${it.marginPct}%）｜槓桿：${it.leverage}x`);
@@ -7537,8 +7555,10 @@
       const baseLimit = tf === '15m' ? 96 : tf === '4h' ? 90 : 120;
       const htfLimit = htf === '1d' ? 45 : htf === '4h' ? 60 : 120;
 
+      let fList = null;
+      let macro = null;
       try {
-        const [fList, macro] = await Promise.all([
+        [fList, macro] = await Promise.all([
           Promise.all(symbols.map(async sym => {
             const [pRes, hRes] = await Promise.all([
               fetchPublicKlines(sym, tf, baseLimit),
@@ -7549,9 +7569,16 @@
           macroPromise
         ]);
         an.macro = macro;
+      } catch (err) {
+        publicFailed = true;
+        an.macro = await macroPromise;
+        addLog(`公開即時 K 線連線失敗（${err.message}），切換為遊戲盤面備援分析…`);
+      }
 
+      // 網路抓取與指標計算分離：避免程式內部例外被誤判為斷線而混入重複的備援卡片
+      if (!publicFailed && Array.isArray(fList) && fList.length) {
         const entryStyle = settings.ex.planEntryStyle || 'close';
-        // 先計算 BTC 領頭羊體制與方向，供 ETH / SOL 連動校正
+        // 先計算 BTC 領頭羊體制與方向（dirScore），供 ETH / SOL 連動校正
         let btcContext = null;
         const btcEntry = fList.find(x => x.sym === 'BTCUSDT');
         if (btcEntry) {
@@ -7561,6 +7588,7 @@
             { tfMode: tf, macro, btcContext: null }
           );
           btcContext = {
+            dirScore: btcSpot.dirScore,
             score: btcSpot.score,
             htfTrend: btcSpot.metrics.htfTrend,
             regime: btcSpot.metrics.regime
@@ -7577,18 +7605,16 @@
           items.push(spotItem);
           const pg = computePlannedOrdersForSymbol(
             sym, pRes.candles, hRes ? hRes.candles : null,
-            gamePrices[sym] || null, riskCfg, macro, tf, spotItem.score, entryStyle,
+            gamePrices[sym] || null, riskCfg, macro, tf, spotItem.dirScore, entryStyle,
             sym === 'BTCUSDT' ? null : btcContext
           );
           if (pg) plannedOrders.push(pg);
         });
-      } catch (err) {
-        publicFailed = true;
-        an.macro = await macroPromise;
-        addLog(`公開即時 K 線連線失敗（${err.message}），切換為遊戲盤面備援分析…`);
       }
 
       if (publicFailed || !items.length) {
+        items.length = 0;
+        plannedOrders.length = 0;
         const domMap = await scanGamePricesFallback(symbols);
         usedSource = '遊戲盤面備援（24h 漲跌）';
         symbols.forEach(sym => {
@@ -7596,7 +7622,7 @@
           const spotItem = analyzeSymbolFromDomFallback(sym, domInfo, riskCfg);
           items.push(spotItem);
           const pg = computePlannedOrdersForSymbol(
-            sym, null, null, domInfo?.price || gamePrices[sym] || null, riskCfg, an.macro, tf, spotItem.score, settings.ex.planEntryStyle || 'close', null
+            sym, null, null, domInfo?.price || gamePrices[sym] || null, riskCfg, an.macro, tf, spotItem.dirScore, settings.ex.planEntryStyle || 'close', null
           );
           if (pg) plannedOrders.push(pg);
         });
@@ -7696,7 +7722,7 @@
       return;
     }
 
-    const success = await openExPosition(item.action, `分析報告建議（${item.score}分）`, true, {
+    const success = await openExPosition(item.action, `分析報告建議（推薦 ${item.score}分）`, true, {
       symbol: item.symbol,
       leverage: item.leverage,
       margin: Math.max(10000, orderMargin),
@@ -15892,10 +15918,14 @@
         <span class="hub-section-title">三幣即時建議（${escapeHtml(an.sourceLabel)}）</span>
         <button type="button" class="hub-btn-sm" data-an-act="copy-summary">複製完整摘要</button>
       </div>
+      <div style="font-size:10.5px;color:var(--muted);margin:-4px 2px 8px;line-height:1.45">
+        評分統一為 <strong>0～100</strong>：越接近 <strong>100</strong> 越建議操作（買多／買空皆同），越接近 <strong>0</strong> 越不建議／觀望。
+      </div>
 
       <div data-an-cards>
         ${an.items.map((it, idx) => {
           const actTagCls = it.action === 'long' ? 'exact' : it.action === 'short' ? 'none' : 'near';
+          const scoreTagCls = it.score >= 65 ? 'exact' : it.score >= 50 ? 'near' : '';
           const showTech = !!an.expandedTech[it.symbol];
           return `
             <div class="hub-card" style="border-left:3px solid ${it.action === 'long' ? 'var(--success)' : it.action === 'short' ? 'var(--danger)' : 'var(--warn)'}">
@@ -15903,7 +15933,7 @@
                 <div style="display:flex;align-items:center;gap:6px">
                   <strong style="font-size:14.5px">${escapeHtml(it.ticker)}</strong>
                   <span class="hub-tag ${actTagCls}">${escapeHtml(it.actionLabel)}</span>
-                  <span class="hub-tag">評分 ${it.score}</span>
+                  <span class="hub-tag ${scoreTagCls}">推薦 ${it.score}分</span>
                 </div>
                 <div style="text-align:right;font-size:12px;font-weight:800">
                   ${formatExPrice(it.price)}
@@ -16041,7 +16071,7 @@
       ${planRankingHtml}
 
       <div style="font-size:11px;color:var(--muted);margin-bottom:8px;padding:0 2px;line-height:1.5">
-        目前採 <strong>${escapeHtml(curTfLabel)}</strong>＋<strong>${escapeHtml(cfg.planEntryStyle === 'deep' ? '深水接針' : cfg.planEntryStyle === 'balanced' ? '標準波段' : '貼近快成交')}</strong>＋預設填入 <strong>${cfg.planTpMode === 'tp2' ? 'TP2 波段目標' : 'TP1 穩健鎖利'}</strong>（過夜關 Safari 時由遊戲伺服器執行原生 TP/SL，優先用 TP1 較不易賺變虧）。
+        評分統一為 <strong>0～100</strong>（接近 100 越建議、接近 0 越不建議）。目前採 <strong>${escapeHtml(curTfLabel)}</strong>＋<strong>${escapeHtml(cfg.planEntryStyle === 'deep' ? '深水接針' : cfg.planEntryStyle === 'balanced' ? '標準波段' : '貼近快成交')}</strong>＋預設 <strong>${cfg.planTpMode === 'tp2' ? 'TP2 波段目標' : 'TP1 穩健鎖利'}</strong>（過夜時由遊戲伺服器執行止盈／止損）。
       </div>
 
       ${an.plannedOrders.map((pg, gIdx) => `
@@ -16129,7 +16159,7 @@
       <div class="hub-card" style="text-align:center;padding:22px 14px">
         <strong style="display:block;font-size:14px;margin-bottom:6px">尚未產生推薦計畫委託</strong>
         <div style="font-size:12px;color:var(--muted);margin-bottom:10px">
-          分析近 2～5 天盤勢區間、資金費率與市場情緒後，直接算出「漲到哪裡預約買空、跌到哪裡預約買多」與止盈止損價格。
+          依你選的分析週期與掛單距離，直接算出「漲到哪裡預約買空、跌到哪裡預約買多」與止盈止損價格。
         </div>
         <button type="button" class="hub-btn-sm active" style="padding:8px 16px;font-size:12.5px" data-an-act="run-a" ${busyAttr}>立即產生推薦計畫委託</button>
       </div>
@@ -16143,7 +16173,7 @@
         </div>
 
         <div class="hub-field" style="margin-bottom:8px">
-          <label>風險偏好（積極已強化 RR 2.1｜新增「進攻」最高 50x・自動防強平）</label>
+          <label>風險偏好（槓桿倍數）</label>
           <div class="hub-seg" data-an-risk>
             <button type="button" data-val="conservative" style="padding:6px 2px;line-height:1.25" class="${cfg.riskProfile === 'conservative' ? 'active' : ''}">保守<br><span style="font-size:9.5px;opacity:.82">≤25%・5x</span></button>
             <button type="button" data-val="balanced" style="padding:6px 2px;line-height:1.25" class="${cfg.riskProfile === 'balanced' ? 'active' : ''}">穩健<br><span style="font-size:9.5px;opacity:.82">≤40%・10x</span></button>
@@ -16153,29 +16183,37 @@
         </div>
 
         <div class="hub-field" style="margin-bottom:8px">
-          <label>分析週期（搭配高一級趨勢＋體制辨識）</label>
+          <label>分析週期</label>
           <div class="hub-seg" data-an-tf>
             <button type="button" data-val="15m" class="${cfg.analysisTimeframe === '15m' ? 'active' : ''}">15分（短線）</button>
             <button type="button" data-val="1h" class="${cfg.analysisTimeframe === '1h' ? 'active' : ''}">1小時（波段）</button>
             <button type="button" data-val="4h" class="${cfg.analysisTimeframe === '4h' ? 'active' : ''}">4小時（中線）</button>
           </div>
+          <div style="font-size:10.5px;color:var(--muted);margin-top:3px;line-height:1.35">
+            看多久的走勢來判斷方向：15分適合快進快出、1小時看當天起伏、4小時適合放過夜或幾天。
+          </div>
         </div>
 
-        <div class="hub-form-grid" style="margin-top:0">
-          <div class="hub-field">
-            <label>掛單距離（獨立控制成交率）</label>
-            <div class="hub-seg" data-an-entry>
-              <button type="button" data-val="close" style="padding:5px 2px;font-size:11px" class="${(cfg.planEntryStyle || 'close') === 'close' ? 'active' : ''}">貼近快買</button>
-              <button type="button" data-val="balanced" style="padding:5px 2px;font-size:11px" class="${cfg.planEntryStyle === 'balanced' ? 'active' : ''}">標準</button>
-              <button type="button" data-val="deep" style="padding:5px 2px;font-size:11px" class="${cfg.planEntryStyle === 'deep' ? 'active' : ''}">深水接針</button>
-            </div>
+        <div class="hub-field" style="margin-bottom:8px">
+          <label>掛單距離</label>
+          <div class="hub-seg" data-an-entry>
+            <button type="button" data-val="close" style="padding:5px 2px;font-size:11px" class="${(cfg.planEntryStyle || 'close') === 'close' ? 'active' : ''}">貼近快買</button>
+            <button type="button" data-val="balanced" style="padding:5px 2px;font-size:11px" class="${cfg.planEntryStyle === 'balanced' ? 'active' : ''}">標準</button>
+            <button type="button" data-val="deep" style="padding:5px 2px;font-size:11px" class="${cfg.planEntryStyle === 'deep' ? 'active' : ''}">深水接針</button>
           </div>
-          <div class="hub-field">
-            <label>預設止盈目標（填入遊戲用）</label>
-            <div class="hub-seg" data-an-tpmode>
-              <button type="button" data-val="tp1" style="padding:5px 2px;font-size:11px" class="${(cfg.planTpMode || 'tp1') === 'tp1' ? 'active' : ''}">TP1 鎖利</button>
-              <button type="button" data-val="tp2" style="padding:5px 2px;font-size:11px" class="${cfg.planTpMode === 'tp2' ? 'active' : ''}">TP2 波段</button>
-            </div>
+          <div style="font-size:10.5px;color:var(--muted);margin-top:3px;line-height:1.35">
+            等價格走到哪裡才自動買：越貼近越容易成交；選「深水」則是等大跌大漲才撿便宜。
+          </div>
+        </div>
+
+        <div class="hub-field">
+          <label>預設止盈目標</label>
+          <div class="hub-seg" data-an-tpmode>
+            <button type="button" data-val="tp1" style="padding:5px 2px;font-size:11px" class="${(cfg.planTpMode || 'tp1') === 'tp1' ? 'active' : ''}">TP1 鎖利</button>
+            <button type="button" data-val="tp2" style="padding:5px 2px;font-size:11px" class="${cfg.planTpMode === 'tp2' ? 'active' : ''}">TP2 波段</button>
+          </div>
+          <div style="font-size:10.5px;color:var(--muted);margin-top:3px;line-height:1.35">
+            賺多少自動賣出落袋：TP1 目標較近、早點賺到收手；TP2 賺較多，但比較容易中途跌回。
           </div>
         </div>
 

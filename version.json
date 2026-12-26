@@ -1,6 +1,6 @@
 {
-  "version": "3.0.5",
-  "note": "交易所分析調校：修正止盈判斷標準。新增掛單距離切換（預設貼近快成交）與局部轉折/均線回測權重、升級體制自適應多因子模型（ADX/OBV/背離/影線/BTC連動/選填OI與多空比）、新增 TP1穩健鎖利／TP2波段延伸雙目標＋保本提醒＋成交機率與打平勝率",
+  "version": "3.0.6",
+  "note": "修復 btcCtx 變數錯字導致退回備援並重複顯示兩個 BTC 的問題（分離網路/運算例外並清空備援陣列）；統一即時買賣建議與推薦計畫委託為 0～100 評分標準（接近 100 越建議、接近 0 越不建議）；精簡風險偏好標題並補上分析週期／掛單距離／預設止盈的白話說明",
   "url": "https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js",
   "cdnUrl": "https://cdn.jsdelivr.net/gh/lilchickennn/SZG_Assistant@main/szg-helper.user.js",
   "pagesUrl": "https://lilchickennn.github.io/SZG_Assistant/szg-helper.user.js"
