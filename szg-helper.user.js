@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         上漲谷 小幫手
 // @namespace    local.szg08.market-hub
-// @version      3.0.4
-// @description  v3.0.4 交易所分析引擎全面升級：修正推薦計畫委託與 15m/1h/4h 週期脫鉤問題（4h 改看 4h+1d 並放寬波段帶）、統一 TP/SL 價格與 ROI 夾值基準並加入強平距離保護、強化「積極」參數（RR 2.1 / 25x 門檻放寬 / 降 VWAP 早止盈干預）、新增第四檔「進攻」模式（≤80%・50x），並加入 0～100 掛單評分與跨幣種資金優先投注排行榜。
+// @version      3.0.5
+// @description  v3.0.5 交易所分析與掛單全面調校：新增獨立「掛單距離（貼近快成交／標準波段／深水接針）」收緊過夜進場帶並加入局部波段轉折點與均線回測權重；升級為市場體制自適應多因子模型（ADX/DI體制辨識、OBV量能、RSI背離、影線拒絕、波動壓縮、BTC領漲領跌連動及選填OI/多空比）；修正止盈過高易拉回止損問題，新增 TP1穩健鎖利／TP2波段延伸雙目標、保本上移提醒、打平需勝率與成交機率評估。
 // @match        https://play.szg08.com/game/*
 // @match        https://play.szg08.com/game*
 // @updateURL    https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js
@@ -19,7 +19,7 @@
   /* ==========================================================================
    * 0. 內建自動更新引導器（Self-Bootstrap：現況快取直載 ＋ jsDelivr／GitHub Pages 第二路徑）
    * ========================================================================== */
-  const FILE_VERSION = '3.0.4';
+  const FILE_VERSION = '3.0.5';
   const UPDATE_CACHE_KEY = 'szg_hub_cached_code_v1';
   const UPDATE_META_KEY = 'szg_hub_update_meta_v1';
   const DEFAULT_UPDATE_CONFIG = {
@@ -182,7 +182,7 @@
   /* ==========================================================================
    * 1. 常數與對照表（v1.1 對齊自由市場篩選選單與背包顯示名稱）
    * ========================================================================== */
-  const VERSION = '3.0.4';
+  const VERSION = '3.0.5';
   const ROOT_ID = 'szg-hub-root';
   const SETTINGS_KEY = 'szg_hub_settings_v1';
   const SESSION_KEY = 'szg_hub_session_v1';
@@ -235,27 +235,31 @@
   const EX_RISK_PROFILES = {
     conservative: {
       label: '保守', maxTotalPct: 0.25, singleCapPct: 0.15,
-      maxLev: 5, baseLev: 5, slMult: 1.3, rr: 2.0,
-      slRoiCap: 25, tpRoiCap: 80, levFullAtrPct: 1.0, levDropAtrPct: 2.5,
+      maxLev: 5, baseLev: 5, slMult: 1.25,
+      tp1Rr: 1.35, tp2Rr: 1.85, rr: 1.45,
+      slRoiCap: 25, tpRoiCap: 70, levFullAtrPct: 1.0, levDropAtrPct: 2.5,
       allowVwapShrink: true
     },
     balanced: {
       label: '穩健', maxTotalPct: 0.40, singleCapPct: 0.22,
-      maxLev: 10, baseLev: 5, slMult: 1.5, rr: 1.9,
-      slRoiCap: 35, tpRoiCap: 100, levFullAtrPct: 1.2, levDropAtrPct: 2.2,
+      maxLev: 10, baseLev: 5, slMult: 1.35,
+      tp1Rr: 1.40, tp2Rr: 1.95, rr: 1.50,
+      slRoiCap: 35, tpRoiCap: 95, levFullAtrPct: 1.2, levDropAtrPct: 2.2,
       allowVwapShrink: true
     },
     aggressive: {
       label: '積極', maxTotalPct: 0.65, singleCapPct: 0.35,
-      maxLev: 25, baseLev: 10, slMult: 1.75, rr: 2.1,
-      slRoiCap: 50, tpRoiCap: 160, levFullAtrPct: 1.6, levDropAtrPct: 2.8,
-      allowVwapShrink: false
+      maxLev: 25, baseLev: 10, slMult: 1.45,
+      tp1Rr: 1.45, tp2Rr: 2.10, rr: 1.65,
+      slRoiCap: 45, tpRoiCap: 140, levFullAtrPct: 1.6, levDropAtrPct: 2.8,
+      allowVwapShrink: true
     },
     offensive: {
       label: '進攻', maxTotalPct: 0.80, singleCapPct: 0.45,
-      maxLev: 50, baseLev: 20, slMult: 1.9, rr: 2.5,
-      slRoiCap: 60, tpRoiCap: 250, levFullAtrPct: 1.35, levDropAtrPct: 2.5,
-      allowVwapShrink: false
+      maxLev: 50, baseLev: 20, slMult: 1.55,
+      tp1Rr: 1.55, tp2Rr: 2.30, rr: 1.85,
+      slRoiCap: 55, tpRoiCap: 200, levFullAtrPct: 1.35, levDropAtrPct: 2.5,
+      allowVwapShrink: true
     }
   };
   const EX_GEMINI_MODELS = [
@@ -484,6 +488,8 @@
       pollSec: 2,                // 行情監控頻率（秒）
       riskProfile: 'balanced',   // conservative | balanced | aggressive | offensive
       analysisTimeframe: '15m',  // 15m | 1h | 4h
+      planEntryStyle: 'close',   // close（貼近快成交） | balanced（標準波段） | deep（深水接針）
+      planTpMode: 'tp1',         // tp1（穩健鎖利 TP1） | tp2（波段延伸 TP2）
       analysisSubTab: 'spot',    // spot | plan（即時建議 / 推薦計畫委託）
       geminiApiKey: '',          // 方案 B：選填 Gemini API Key（僅存於本機）
       geminiModel: 'gemini-4-hydrogen',
@@ -617,6 +623,8 @@
         if (['spot', 'plan'].includes(sx.analysisSubTab)) base.ex.analysisSubTab = sx.analysisSubTab;
         if (['conservative', 'balanced', 'aggressive', 'offensive'].includes(sx.riskProfile)) base.ex.riskProfile = sx.riskProfile;
         if (['15m', '1h', '4h'].includes(sx.analysisTimeframe)) base.ex.analysisTimeframe = sx.analysisTimeframe;
+        if (['close', 'balanced', 'deep'].includes(sx.planEntryStyle)) base.ex.planEntryStyle = sx.planEntryStyle;
+        if (['tp1', 'tp2'].includes(sx.planTpMode)) base.ex.planTpMode = sx.planTpMode;
         if (typeof sx.geminiApiKey === 'string') base.ex.geminiApiKey = sx.geminiApiKey.trim();
         if (typeof sx.geminiModel === 'string' && sx.geminiModel) {
           base.ex.geminiModel = EX_LEGACY_MODEL_MAP[sx.geminiModel] || sx.geminiModel;
@@ -859,6 +867,7 @@
           avgFundingPct: null,
           fundingBias: '',
           fundingMap: {},
+          positioningMap: {},
           updatedAt: 0
         },
         error: '',
@@ -5548,6 +5557,205 @@
     return atr;
   }
 
+
+  /* ---- v3.0.5 體制辨識與多因子結構指標（純 OHLCV 運算，零額外 API 風險） ---- */
+  function calcADX(candles, period = 14) {
+    if (!Array.isArray(candles) || candles.length <= period * 2) return null;
+    const plusDMs = [];
+    const minusDMs = [];
+    const trs = [];
+    for (let i = 1; i < candles.length; i++) {
+      const upMove = candles[i].high - candles[i - 1].high;
+      const downMove = candles[i - 1].low - candles[i].low;
+      plusDMs.push(upMove > downMove && upMove > 0 ? upMove : 0);
+      minusDMs.push(downMove > upMove && downMove > 0 ? downMove : 0);
+      trs.push(Math.max(
+        candles[i].high - candles[i].low,
+        Math.abs(candles[i].high - candles[i - 1].close),
+        Math.abs(candles[i].low - candles[i - 1].close)
+      ));
+    }
+    let trS = 0, pS = 0, mS = 0;
+    for (let i = 0; i < period; i++) {
+      trS += trs[i];
+      pS += plusDMs[i];
+      mS += minusDMs[i];
+    }
+    const dxs = [];
+    let lastPlusDI = 0, lastMinusDI = 0;
+    const pushDX = () => {
+      if (trS <= 0) { dxs.push(0); return; }
+      const pDI = (pS / trS) * 100;
+      const mDI = (mS / trS) * 100;
+      lastPlusDI = pDI;
+      lastMinusDI = mDI;
+      const denom = pDI + mDI;
+      dxs.push(denom > 0 ? (Math.abs(pDI - mDI) / denom) * 100 : 0);
+    };
+    pushDX();
+    for (let i = period; i < trs.length; i++) {
+      trS = trS - trS / period + trs[i];
+      pS = pS - pS / period + plusDMs[i];
+      mS = mS - mS / period + minusDMs[i];
+      pushDX();
+    }
+    if (dxs.length < period) return null;
+    let adx = dxs.slice(0, period).reduce((s, v) => s + v, 0) / period;
+    for (let i = period; i < dxs.length; i++) {
+      adx = ((adx * (period - 1)) + dxs[i]) / period;
+    }
+    const regime = adx >= 25 ? 'trend' : adx < 20 ? 'range' : 'transition';
+    const regimeLabel = regime === 'trend' ? '趨勢盤' : regime === 'range' ? '震盪盤' : '轉折整理';
+    return {
+      adx: Number(adx.toFixed(1)),
+      plusDI: Number(lastPlusDI.toFixed(1)),
+      minusDI: Number(lastMinusDI.toFixed(1)),
+      regime,
+      regimeLabel
+    };
+  }
+
+  function calcOBVTrend(candles, lookback = 20) {
+    if (!Array.isArray(candles) || candles.length < lookback + 2) {
+      return { bias: 'flat', strength: 0, divergence: null };
+    }
+    const slice = candles.slice(-(lookback + 1));
+    let obv = 0;
+    const obvs = [0];
+    let absVolSum = 0;
+    for (let i = 1; i < slice.length; i++) {
+      const v = slice[i].vol > 0 ? slice[i].vol : 1;
+      if (slice[i].close > slice[i - 1].close) obv += v;
+      else if (slice[i].close < slice[i - 1].close) obv -= v;
+      obvs.push(obv);
+      absVolSum += v;
+    }
+    const netObv = obvs[obvs.length - 1] - obvs[0];
+    const normStr = absVolSum > 0 ? netObv / absVolSum : 0;
+    const priceDiff = slice[slice.length - 1].close - slice[0].close;
+    const bias = normStr > 0.14 ? 'up' : normStr < -0.14 ? 'down' : 'flat';
+    let divergence = null;
+    if (priceDiff > 0 && normStr < -0.18) divergence = 'bear';
+    else if (priceDiff < 0 && normStr > 0.18) divergence = 'bull';
+    return { bias, strength: Number(normStr.toFixed(2)), divergence };
+  }
+
+  function calcRsiDivergence(candles, lookback = 28) {
+    if (!Array.isArray(candles) || candles.length < lookback + 16) return null;
+    const closes = candles.map(c => c.close);
+    const total = candles.length;
+    const half = Math.floor(lookback / 2);
+    const prevStart = total - lookback;
+    const curStart = total - half;
+
+    let prevLow = Infinity, prevLowIdx = -1, prevHigh = -Infinity, prevHighIdx = -1;
+    let curLow = Infinity, curLowIdx = -1, curHigh = -Infinity, curHighIdx = -1;
+    for (let i = prevStart; i < curStart; i++) {
+      if (candles[i].low < prevLow) { prevLow = candles[i].low; prevLowIdx = i; }
+      if (candles[i].high > prevHigh) { prevHigh = candles[i].high; prevHighIdx = i; }
+    }
+    for (let i = curStart; i < total; i++) {
+      if (candles[i].low < curLow) { curLow = candles[i].low; curLowIdx = i; }
+      if (candles[i].high > curHigh) { curHigh = candles[i].high; curHighIdx = i; }
+    }
+    const rsiAt = idx => (idx >= 15 ? calcRSI(closes.slice(0, idx + 1), 14) : null);
+    const pLowRsi = rsiAt(prevLowIdx);
+    const cLowRsi = rsiAt(curLowIdx);
+    if (pLowRsi != null && cLowRsi != null && curLow < prevLow * 0.998 && cLowRsi >= pLowRsi + 3.5 && cLowRsi <= 50) {
+      return 'bull';
+    }
+    const pHighRsi = rsiAt(prevHighIdx);
+    const cHighRsi = rsiAt(curHighIdx);
+    if (pHighRsi != null && cHighRsi != null && curHigh > prevHigh * 1.002 && cHighRsi <= pHighRsi - 3.5 && cHighRsi >= 50) {
+      return 'bear';
+    }
+    return null;
+  }
+
+  function detectSwingLevels(candles, left = 2, right = 2, maxLookback = 54) {
+    if (!Array.isArray(candles) || candles.length < left + right + 5) return { highs: [], lows: [] };
+    const start = Math.max(left, candles.length - maxLookback);
+    const end = candles.length - right - 1;
+    const highs = [];
+    const lows = [];
+    for (let i = start; i <= end; i++) {
+      let isHigh = true;
+      let isLow = true;
+      for (let j = i - left; j <= i + right; j++) {
+        if (j === i) continue;
+        if (candles[j].high >= candles[i].high) isHigh = false;
+        if (candles[j].low <= candles[i].low) isLow = false;
+        if (!isHigh && !isLow) break;
+      }
+      if (isHigh) highs.push({ price: candles[i].high, age: candles.length - 1 - i });
+      if (isLow) lows.push({ price: candles[i].low, age: candles.length - 1 - i });
+    }
+    highs.sort((a, b) => a.age - b.age);
+    lows.sort((a, b) => a.age - b.age);
+    return { highs, lows };
+  }
+
+  function calcCandleMetrics(candles, tfMode = '1h') {
+    if (!Array.isArray(candles) || candles.length < 15) {
+      const defMove = tfMode === '15m' ? 1.8 : tfMode === '4h' ? 3.5 : 2.6;
+      return {
+        medianBarRangePct: defMove * 0.35,
+        expectedSwingPct: defMove,
+        wickRejection: null,
+        volRatio: 1,
+        volCompression: 1,
+        compressionLabel: '波動正常'
+      };
+    }
+    const recent = candles.slice(-24);
+    const ranges = recent
+      .map(c => (c.close > 0 ? ((c.high - c.low) / c.close) * 100 : 0))
+      .filter(v => v > 0)
+      .sort((a, b) => a - b);
+    const medRange = ranges.length ? ranges[Math.floor(ranges.length / 2)] : 1.0;
+
+    // 推算未來約 10～14 小時內「合理預期可達振幅 %」（避免止盈設成只有極端暴漲暴跌才碰得到）
+    const mult = tfMode === '15m' ? 4.8 : tfMode === '4h' ? 1.75 : 3.0;
+    const rawExp = medRange * mult;
+    const last12 = candles.slice(tfMode === '15m' ? -48 : tfMode === '4h' ? -4 : -12);
+    const h12 = Math.max(...last12.map(c => c.high));
+    const l12 = Math.min(...last12.map(c => c.low));
+    const lastC = candles[candles.length - 1].close || 1;
+    const actualSpan = lastC > 0 ? ((h12 - l12) / lastC) * 100 : rawExp;
+    const expectedSwingPct = Math.max(0.9, Math.min(9.0, Number((rawExp * 0.55 + actualSpan * 0.45).toFixed(2))));
+
+    // 近 3 根 K 線是否出現長影線拒絕（下影線長=低檔買盤吸收；上影線長=高檔賣壓拒絕）
+    let wickRejection = null;
+    for (let i = candles.length - 1; i >= Math.max(0, candles.length - 3); i--) {
+      const c = candles[i];
+      const full = c.high - c.low;
+      if (full <= 0) continue;
+      const body = Math.abs(c.close - c.open);
+      const upper = c.high - Math.max(c.open, c.close);
+      const lower = Math.min(c.open, c.close) - c.low;
+      if (lower >= full * 0.46 && lower >= body * 1.65) { wickRejection = 'bull'; break; }
+      if (upper >= full * 0.46 && upper >= body * 1.65) { wickRejection = 'bear'; break; }
+    }
+
+    const rVol = candles.slice(-6).reduce((s, c) => s + (c.vol || 0), 0) / 6;
+    const pVol = candles.slice(-24, -6).reduce((s, c) => s + (c.vol || 0), 0) / Math.max(1, candles.slice(-24, -6).length);
+    const volRatio = pVol > 0 ? rVol / pVol : 1;
+
+    const atr5 = calcATR(candles.slice(-14), 5);
+    const atr14 = calcATR(candles, 14);
+    const volCompression = (atr5 && atr14 && atr14 > 0) ? (atr5 / atr14) : 1;
+    const compressionLabel = volCompression < 0.78 ? '波動壓縮(易變盤)' : volCompression > 1.35 ? '波動擴張(易插針)' : '波動常態';
+
+    return {
+      medianBarRangePct: Number(medRange.toFixed(2)),
+      expectedSwingPct,
+      wickRejection,
+      volRatio: Number(volRatio.toFixed(2)),
+      volCompression: Number(volCompression.toFixed(2)),
+      compressionLabel
+    };
+  }
+
   function formatExPrice(n) {
     if (n == null || !Number.isFinite(Number(n))) return '—';
     const v = Number(n);
@@ -5642,8 +5850,14 @@
     return map;
   }
 
-  function analyzeSymbolFromCandles(symbol, candles, htfCandles, gamePrice, riskCfg, sourceName) {
+  function analyzeSymbolFromCandles(symbol, candles, htfCandles, gamePrice, riskCfg, sourceName, opts = {}) {
     const ticker = symbol.replace(/USDT$/i, '');
+    const tfMode = opts.tfMode || settings.ex.analysisTimeframe || '1h';
+    const macro = opts.macro || state.ex.analysis.macro || {};
+    const posData = macro?.positioningMap?.[symbol] || null;
+    const fundingPct = macro?.fundingMap?.[symbol] ?? null;
+    const btcCtx = opts.btcContext || null;
+
     const closes = candles.map(c => c.close);
     const klineLast = closes[closes.length - 1];
     const klineFirst24 = closes[Math.max(0, closes.length - 24)];
@@ -5663,89 +5877,135 @@
     const atr = calcATR(candles, 14);
     const atrPct = (atr && klineLast > 0) ? (atr / klineLast) * 100 : 1.0;
 
+    // 新加入多因子結構變數（全部來自 K 線本身）
+    const adxInfo = calcADX(candles, 14) || { adx: 22, plusDI: 20, minusDI: 20, regime: 'transition', regimeLabel: '轉折整理' };
+    const obvInfo = calcOBVTrend(candles, 20);
+    const rsiDiv = calcRsiDivergence(candles, 28);
+    const candleM = calcCandleMetrics(candles, tfMode);
+    const isTrend = adxInfo.regime === 'trend';
+    const isRange = adxInfo.regime === 'range';
+
     const htfCloses = htfCandles ? htfCandles.map(c => c.close) : [];
     const htfEma7 = htfCloses.length >= 21 ? calcEMA(htfCloses, 7) : null;
     const htfEma21 = htfCloses.length >= 21 ? calcEMA(htfCloses, 21) : null;
     const htfBull = htfEma7 != null && htfEma21 != null ? htfEma7 > htfEma21 : null;
 
+    // 依市場體制動態切換權重：趨勢盤重均線/ADX/量能，震盪盤重 RSI/布林/背離/影線
+    const wTrend = isTrend ? 1.25 : isRange ? 0.72 : 1.0;
+    const wRev = isRange ? 1.32 : isTrend ? 0.72 : 1.0;
+
     let pts = 0;
     const reasons = [];
 
-    // 1. 均線趨勢
+    // 1. 均線結構與 ADX/DI 趨勢強度
     if (ema7 != null && ema21 != null) {
       if (klineLast > ema7 && ema7 > ema21) {
-        pts += 16;
-        reasons.push('短中期走勢呈現多頭排列，買盤力道較強');
+        pts += Math.round(14 * wTrend);
+        reasons.push(`均線多頭排列（${adxInfo.regimeLabel}・ADX ${adxInfo.adx}）`);
       } else if (klineLast < ema7 && ema7 < ema21) {
-        pts -= 16;
-        reasons.push('短中期走勢呈現空頭排列，賣壓偏重');
+        pts -= Math.round(14 * wTrend);
+        reasons.push(`均線空頭排列（${adxInfo.regimeLabel}・ADX ${adxInfo.adx}）`);
       } else if (ema7 > ema21) {
-        pts += 8;
-        reasons.push('短線均線仍在上方，偏多整理中');
+        pts += Math.round(6 * wTrend);
       } else {
-        pts -= 8;
-        reasons.push('短線均線偏弱，反彈力道有限');
+        pts -= Math.round(6 * wTrend);
       }
     }
     if (ema50 != null) {
-      pts += klineLast > ema50 ? 5 : -5;
+      pts += (klineLast > ema50 ? 4 : -4) * (isTrend ? 1.2 : 0.8);
+    }
+    if (isTrend) {
+      pts += adxInfo.plusDI > adxInfo.minusDI ? 6 : adxInfo.minusDI > adxInfo.plusDI ? -6 : 0;
     }
 
     // 2. 高週期大趨勢確認
-    if (htfBull === true) {
-      pts += 10;
-    } else if (htfBull === false) {
-      pts -= 10;
-    }
+    if (htfBull === true) pts += Math.round(9 * wTrend);
+    else if (htfBull === false) pts -= Math.round(9 * wTrend);
 
-    // 3. RSI 超買／超賣與動能
+    // 3. RSI 超買／超賣＋動能
     if (rsi != null) {
       if (rsi < 30) {
-        pts += 12;
-        reasons.push(`短線跌深進入超賣區（RSI ${rsi.toFixed(0)}），容易出現反彈`);
+        pts += Math.round(11 * wRev);
+        reasons.push(`RSI ${rsi.toFixed(0)} 偏低超賣，${isRange ? '震盪盤易反彈' : '留意短彈或鈍化'}`);
       } else if (rsi > 72) {
-        pts -= 12;
-        reasons.push(`短線漲多過熱（RSI ${rsi.toFixed(0)}），追多風險較高`);
+        pts -= Math.round(11 * wRev);
+        reasons.push(`RSI ${rsi.toFixed(0)} 過熱超買，${isRange ? '震盪盤易回檔' : '追多風險偏高'}`);
       } else if (rsi >= 53 && rsi <= 68) {
-        pts += 7;
+        pts += Math.round(5 * wTrend);
       } else if (rsi >= 32 && rsi <= 47) {
-        pts -= 7;
+        pts -= Math.round(5 * wTrend);
       }
     }
 
     // 4. MACD 動能方向
     if (macd) {
-      if (macd.hist > 0 && macd.histRising) {
-        pts += 9;
-        if (reasons.length < 2) reasons.push('上攻動能持續增強，順勢做多勝率較佳');
-      } else if (macd.hist < 0 && !macd.histRising) {
-        pts -= 9;
-        if (reasons.length < 2) reasons.push('下殺動能持續擴大，順勢做空較有利');
-      } else if (macd.hist > 0) {
-        pts += 3;
-      } else {
-        pts -= 3;
+      if (macd.hist > 0 && macd.histRising) pts += 7;
+      else if (macd.hist < 0 && !macd.histRising) pts -= 7;
+      else if (macd.hist > 0) pts += 2;
+      else pts -= 2;
+    }
+
+    // 5. 布林通道高低位（震盪盤提高權重）
+    if (bb) {
+      if (bb.pctB < 0.16) {
+        pts += Math.round(6 * wRev);
+        if (reasons.length < 2) reasons.push('貼近布林下軌支撐，下跌空間相對有限');
+      } else if (bb.pctB > 0.84) {
+        pts -= Math.round(6 * wRev);
+        if (reasons.length < 2) reasons.push('逼近布林上軌壓力，容易遇壓回測');
       }
     }
 
-    // 5. 布林通道高低位
-    if (bb) {
-      if (bb.pctB < 0.15) {
-        pts += 5;
-        if (reasons.length < 2) reasons.push('價格貼近近期低檔支撐區，下跌空間相對有限');
-      } else if (bb.pctB > 0.85) {
-        pts -= 5;
-        if (reasons.length < 2) reasons.push('價格逼近近期高檔壓力區，容易遇壓拉回');
+    // 6. 量能 OBV 確認、RSI 背離與長影線吸收
+    if (obvInfo.bias === 'up') pts += 4;
+    else if (obvInfo.bias === 'down') pts -= 4;
+    if (obvInfo.divergence === 'bull') {
+      pts += 5;
+      if (reasons.length < 3) reasons.push('量價底背離：買盤暗中承接');
+    } else if (obvInfo.divergence === 'bear') {
+      pts -= 5;
+      if (reasons.length < 3) reasons.push('量價頂背離：漲勢量縮留意假突破');
+    }
+    if (rsiDiv === 'bull') {
+      pts += 6;
+      if (reasons.length < 3) reasons.push('出現 RSI 底背離反彈訊號');
+    } else if (rsiDiv === 'bear') {
+      pts -= 6;
+      if (reasons.length < 3) reasons.push('出現 RSI 頂背離反轉訊號');
+    }
+    if (candleM.wickRejection === 'bull') pts += 3;
+    else if (candleM.wickRejection === 'bear') pts -= 3;
+
+    // 7. 永續持倉 OI 與散戶多空比（選填非阻塞，有讀到才加權）
+    if (posData) {
+      if (posData.lsRatio != null) {
+        if (posData.lsRatio >= 2.0) pts -= 4;       // 散戶做多過熱，易洗多
+        else if (posData.lsRatio <= 0.65) pts += 4; // 散戶做空擁擠，易軋空
       }
+      if (posData.oiChangePct != null && Math.abs(posData.oiChangePct) >= 2.5) {
+        const upPx = changePct > 0;
+        if (posData.oiChangePct > 0) pts += upPx ? 3 : -3; // 增倉順勢確認
+      }
+    }
+    if (fundingPct != null) {
+      if (fundingPct >= 0.04) pts -= 3;
+      else if (fundingPct <= -0.025) pts += 3;
+    }
+
+    // 8. BTC 領頭羊連動校正（僅針對 ETH / SOL）
+    if (btcCtx && symbol !== 'BTCUSDT') {
+      if (btcCtx.regime === 'trend' && btcCtx.score >= 66) pts += 4;
+      else if (btcCtx.regime === 'trend' && btcCtx.score <= 34) pts -= 4;
     }
 
     const score = Math.max(5, Math.min(95, Math.round(50 + pts)));
     let action = 'wait';
     let actionLabel = '暫時觀望';
-    if (score >= 64) {
+    const triggerThr = isRange ? 15 : 14;
+    if (score >= 50 + triggerThr) {
       action = 'long';
       actionLabel = score >= 76 ? '強烈建議買多' : '建議買多';
-    } else if (score <= 36) {
+    } else if (score <= 50 - triggerThr) {
       action = 'short';
       actionLabel = score <= 24 ? '強烈建議買空' : '建議買空';
     }
@@ -5753,23 +6013,30 @@
 
     if (action === 'wait') {
       reasons.length = 0;
-      reasons.push('多空訊號互相拉扯、方向不明朗，先保留楓幣觀望避免被震盪洗盤');
+      reasons.push(`${adxInfo.regimeLabel}（ADX ${adxInfo.adx}）多空訊號拉扯，建議先觀望或改掛「貼近快成交」計畫委託`);
     } else if (htfBull != null) {
       const aligned = (action === 'long' && htfBull) || (action === 'short' && !htfBull);
-      reasons.push(aligned ? '大週期方向一致，屬於順勢操作' : '屬短線逆勢波段，務必嚴格遵守止損');
+      reasons.push(aligned ? '大週期方向一致，屬順勢操作' : '屬短線逆勢波段，務必帶好止損並優先用 TP1');
     }
 
     const slRoiCapCfg = Number(riskCfg.slRoiCap) || 40;
     const tpRoiCapCfg = Number(riskCfg.tpRoiCap) || 120;
     const levFullAtr = Number(riskCfg.levFullAtrPct) || 1.2;
     const levDropAtr = Number(riskCfg.levDropAtrPct) || 2.2;
-    const tfScale = settings.ex.analysisTimeframe === '4h' ? 0.52
-      : settings.ex.analysisTimeframe === '15m' ? 1.65 : 1.0;
+    const tfScale = tfMode === '4h' ? 0.52 : tfMode === '15m' ? 1.65 : 1.0;
     const normAtrPct = atrPct * tfScale;
 
-    // 動態止損目標價距（先算合理止損價距，再確保槓桿不讓止損超出逐倉強平）
-    const slMovePct = Math.max(0.65, Math.min(3.8, atrPct * riskCfg.slMult * (settings.ex.analysisTimeframe === '4h' ? 0.72 : 1.0)));
-    const tpMovePct = slMovePct * riskCfg.rr;
+    // 貼合體制與實際振幅的止損／雙階止盈（TP1 穩健鎖利 / TP2 波段目標）
+    const slBase = tfMode === '4h' ? 0.60 : tfMode === '15m' ? 0.65 : 0.68;
+    const slMin = tfMode === '4h' ? 1.05 : tfMode === '15m' ? 0.65 : 0.80;
+    const slMax = tfMode === '4h' ? 2.6 : tfMode === '15m' ? 1.4 : 2.0;
+    const slMovePct = Math.max(slMin, Math.min(slMax, atrPct * slBase * (riskCfg.slMult / 1.5)));
+    const tp1RrBase = (Number(riskCfg.tp1Rr) || 1.40) + (isRange ? -0.10 : isTrend ? 0.10 : 0);
+    const tp2RrBase = (Number(riskCfg.tp2Rr) || 1.95) + (isRange ? -0.20 : isTrend ? 0.15 : 0);
+    const expCap1 = candleM.expectedSwingPct * (isRange ? 0.78 : 0.95);
+    const expCap2 = candleM.expectedSwingPct * (isRange ? 1.20 : 1.55);
+    const tp1MovePct = Math.max(slMovePct * 1.25, 0.30, Math.min(slMovePct * Math.max(1.25, tp1RrBase), expCap1));
+    const tp2MovePct = Math.max(tp1MovePct * 1.32, Math.min(slMovePct * Math.max(tp1RrBase + 0.4, tp2RrBase), Math.max(tp1MovePct * 1.32, expCap2)));
 
     // 動態槓桿（依標準化波動率＋訊號強度，並自動避開強平距離）
     let leverage = riskCfg.baseLev;
@@ -5800,16 +6067,21 @@
       levReason = `防強平降為 ${leverage}x`;
     }
 
-    // 統一以夾值後之整數 ROI 計算止盈止損價，確保卡片 % 與成交價完全一致
     const spotEffSlCap = Math.max(8, Math.min(slRoiCapCfg, Math.floor(calcEstLiqPct(leverage) * leverage * 0.72)));
     const spotBeRoi = leverage * EX_FEE_RATE_SIDE * 2 * 100;
     const slPct = Math.max(8, Math.min(spotEffSlCap, Math.round(slMovePct * leverage)));
-    const minSpotTp = Math.max(Math.round(slPct * Math.max(1.5, riskCfg.rr * 0.85)), Math.ceil(spotBeRoi * 2.5));
-    const tpPct = Math.max(minSpotTp, Math.min(tpRoiCapCfg, Math.round(tpMovePct * leverage)));
+    const minSpotTp1 = Math.max(Math.ceil(spotBeRoi * 3.0), Math.round(slPct * 1.30));
+    const tp1Pct = Math.max(minSpotTp1, Math.min(tpRoiCapCfg, Math.round(tp1MovePct * leverage)));
+    const tp2Pct = Math.max(tp1Pct + Math.max(6, Math.round(slPct * 0.40)), Math.min(tpRoiCapCfg, Math.round(tp2MovePct * leverage)));
+    const useTp2 = settings.ex.planTpMode === 'tp2';
+    const tpPct = useTp2 ? tp2Pct : tp1Pct;
 
-    const tpPrice = action === 'short'
-      ? price * (1 - tpPct / (leverage * 100))
-      : price * (1 + tpPct / (leverage * 100));
+    const mkPrice = roi => action === 'short'
+      ? price * (1 - roi / (leverage * 100))
+      : price * (1 + roi / (leverage * 100));
+    const tpPrice = mkPrice(tpPct);
+    const tp1Price = mkPrice(tp1Pct);
+    const tp2Price = mkPrice(tp2Pct);
     const slPrice = action === 'short'
       ? price * (1 + slPct / (leverage * 100))
       : price * (1 - slPct / (leverage * 100));
@@ -5826,12 +6098,16 @@
       confidence,
       action,
       actionLabel,
-      reasonLines: reasons.slice(0, 2),
+      reasonLines: reasons.slice(0, 3),
       leverage,
       levReason,
       tpPct,
+      tp1Pct,
+      tp2Pct,
       slPct,
       tpPrice,
+      tp1Price,
+      tp2Price,
       slPrice,
       supportPrice,
       resistPrice,
@@ -5844,9 +6120,22 @@
         ema7: ema7 ? ema7 * scale : null,
         ema21: ema21 ? ema21 * scale : null,
         rsi,
+        adx: adxInfo.adx,
+        plusDI: adxInfo.plusDI,
+        minusDI: adxInfo.minusDI,
+        regime: adxInfo.regime,
+        regimeLabel: adxInfo.regimeLabel,
+        obvBias: obvInfo.bias,
+        obvDiv: obvInfo.divergence,
+        rsiDiv,
+        wickRejection: candleM.wickRejection,
+        expectedSwingPct: candleM.expectedSwingPct,
+        compressionLabel: candleM.compressionLabel,
         macdHist: macd ? macd.hist : null,
         bbPctB: bb ? bb.pctB * 100 : null,
         atrPct,
+        oiChangePct: posData?.oiChangePct ?? null,
+        lsRatio: posData?.lsRatio ?? null,
         htfTrend: htfBull === true ? '偏多' : htfBull === false ? '偏空' : '中性'
       }
     };
@@ -6042,6 +6331,42 @@
     return null;
   }
 
+
+  async function fetchFuturesPositioning(symbol) {
+    const out = { oiChangePct: null, lsRatio: null };
+    const safeGet = async url => {
+      try {
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const tid = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
+        const res = await fetch(url, {
+          method: 'GET', mode: 'cors', cache: 'no-store',
+          signal: ctrl ? ctrl.signal : undefined
+        });
+        if (tid) clearTimeout(tid);
+        if (!res.ok) return null;
+        return await res.json();
+      } catch (_) {
+        return null;
+      }
+    };
+    const [oiRows, lsRows] = await Promise.all([
+      safeGet(`https://fapi.binance.com/futures/data/openInterestHist?symbol=${symbol}&period=1h&limit=6`),
+      safeGet(`https://fapi.binance.com/futures/data/globalLongShortAccountRatio?symbol=${symbol}&period=1h&limit=3`)
+    ]);
+    if (Array.isArray(oiRows) && oiRows.length >= 2) {
+      const first = parseFloat(oiRows[0]?.sumOpenInterestValue || oiRows[0]?.sumOpenInterest);
+      const last = parseFloat(oiRows[oiRows.length - 1]?.sumOpenInterestValue || oiRows[oiRows.length - 1]?.sumOpenInterest);
+      if (Number.isFinite(first) && Number.isFinite(last) && first > 0) {
+        out.oiChangePct = Number((((last - first) / first) * 100).toFixed(2));
+      }
+    }
+    if (Array.isArray(lsRows) && lsRows.length >= 1) {
+      const r = parseFloat(lsRows[lsRows.length - 1]?.longShortRatio);
+      if (Number.isFinite(r) && r > 0) out.lsRatio = Number(r.toFixed(2));
+    }
+    return (out.oiChangePct != null || out.lsRatio != null) ? out : null;
+  }
+
   function calcVWAP(candles) {
     if (!candles || !candles.length) return null;
     let pv = 0;
@@ -6055,14 +6380,14 @@
     return volSum > 0 ? pv / volSum : null;
   }
 
-  function clusterLevelCandidates(candidates, currentPrice, side, bandCfg = null) {
-    const bMin = bandCfg?.minPct ?? 0.8;
-    const bMax = bandCfg?.maxPct ?? 11.0;
-    const tol = bandCfg?.clusterTol ?? 0.0065;
-    const idealMin = bandCfg?.idealMin ?? 1.5;
-    const idealMax = bandCfg?.idealMax ?? 5.8;
-    const okMin = bandCfg?.okMin ?? 1.0;
-    const okMax = bandCfg?.okMax ?? 7.8;
+  function clusterLevelCandidates(candidates, currentPrice, side, bandCfg = null, entryStyle = 'close') {
+    const bMin = bandCfg?.minPct ?? 0.35;
+    const bMax = bandCfg?.maxPct ?? 2.6;
+    const tol = bandCfg?.clusterTol ?? 0.0045;
+    const idealMin = bandCfg?.idealMin ?? 0.60;
+    const idealMax = bandCfg?.idealMax ?? 1.60;
+    const okMin = bandCfg?.okMin ?? 0.40;
+    const okMax = bandCfg?.okMax ?? 2.10;
 
     // side === 'short' -> 嚴格高於現價；side === 'long' -> 嚴格低於現價
     const valid = candidates.filter(c => {
@@ -6092,15 +6417,21 @@
       }
     });
 
-    // 評分：共振權重越高越好，距離落在該週期理想掛單帶加分，太近易掃噪音、太遠難成交
+    // 評分：共振權重越高越好，落在該週期×掛單距離的理想帶加分；close 模式微偏好較近第一關
     clusters.forEach(cl => {
       const distAbs = Math.abs(((cl.center - currentPrice) / currentPrice) * 100);
       let distBonus = 0;
-      if (distAbs >= idealMin && distAbs <= idealMax) distBonus = 2.0;
-      else if (distAbs >= okMin && distAbs <= okMax) distBonus = 0.8;
+      if (distAbs >= idealMin && distAbs <= idealMax) distBonus = 2.4;
+      else if (distAbs >= okMin && distAbs <= okMax) distBonus = 0.9;
       else if (distAbs < okMin) distBonus = -1.2;
-      else distBonus = -0.8;
-      cl.finalScore = cl.weight + distBonus;
+      else distBonus = -1.0;
+
+      const proximityBonus = entryStyle === 'close'
+        ? Math.max(-0.8, 0.9 - distAbs * 0.35)
+        : entryStyle === 'deep'
+          ? Math.min(0.8, distAbs * 0.12)
+          : 0;
+      cl.finalScore = cl.weight + distBonus + proximityBonus;
       cl.distAbs = distAbs;
     });
 
@@ -6115,41 +6446,59 @@
     return Number(val.toFixed(4));
   }
 
-  function getPlanTfProfile(tfMode) {
+  function getPlanTfProfile(tfMode, entryStyle = 'close') {
+    const style = ['close', 'balanced', 'deep'].includes(entryStyle) ? entryStyle : 'close';
+    const bands = {
+      '15m': {
+        close:    { minPct: 0.25, maxPct: 1.8, clusterTol: 0.0030, idealMin: 0.45, idealMax: 1.10, okMin: 0.30, okMax: 1.50 },
+        balanced: { minPct: 0.45, maxPct: 3.0, clusterTol: 0.0040, idealMin: 0.80, idealMax: 1.80, okMin: 0.55, okMax: 2.50 },
+        deep:     { minPct: 0.90, maxPct: 5.0, clusterTol: 0.0050, idealMin: 1.50, idealMax: 3.00, okMin: 1.10, okMax: 4.20 }
+      },
+      '1h': {
+        close:    { minPct: 0.35, maxPct: 2.6, clusterTol: 0.0045, idealMin: 0.60, idealMax: 1.60, okMin: 0.40, okMax: 2.10 },
+        balanced: { minPct: 0.70, maxPct: 4.8, clusterTol: 0.0055, idealMin: 1.20, idealMax: 2.80, okMin: 0.85, okMax: 3.80 },
+        deep:     { minPct: 1.40, maxPct: 8.5, clusterTol: 0.0065, idealMin: 2.40, idealMax: 5.00, okMin: 1.70, okMax: 6.80 }
+      },
+      '4h': {
+        close:    { minPct: 0.55, maxPct: 3.8, clusterTol: 0.0060, idealMin: 0.90, idealMax: 2.20, okMin: 0.60, okMax: 3.00 },
+        balanced: { minPct: 1.00, maxPct: 6.8, clusterTol: 0.0075, idealMin: 1.80, idealMax: 4.20, okMin: 1.25, okMax: 5.50 },
+        deep:     { minPct: 2.20, maxPct: 12.0, clusterTol: 0.0090, idealMin: 3.50, idealMax: 7.20, okMin: 2.60, okMax: 9.50 }
+      }
+    };
+    const styleLabel = style === 'close' ? '貼近快成交' : style === 'deep' ? '深水接針' : '標準波段';
+    const band = bands[tfMode]?.[style] || bands['1h'].close;
+
     if (tfMode === '15m') {
       return {
-        tf: '15m', htf: '1h', pairLabel: '15m＋1h',
+        tf: '15m', htf: '1h', pairLabel: '15m＋1h', entryStyle: style, styleLabel,
         rangeLabel: '24h 區間', longLabel: '15m', htfLabel: '1h',
         shortBars: 48, prevBars: 48, longBars: 96, volBars: 12,
-        band: { minPct: 0.6, maxPct: 5.5, clusterTol: 0.0045, idealMin: 1.0, idealMax: 3.2, okMin: 0.7, okMax: 4.5 },
-        atrRefScale: 1.65,
-        slBaseMult: 0.65, slMin: 0.65, slMax: 1.9,
-        fallbackMult: 1.15, fallbackMin: 1.1, fallbackMax: 3.2,
+        band, atrRefScale: 1.65,
+        slBaseMult: 0.65, slMin: 0.65, slMax: 1.4,
+        fallbackMult: style === 'close' ? 0.65 : style === 'deep' ? 1.55 : 1.0,
         nearTag: '近12h高點', farTag: '近24h前高', nearLowTag: '近12h低點', farLowTag: '近24h前低',
         vwapTag: '12h均價帶'
       };
     }
     if (tfMode === '4h') {
       return {
-        tf: '4h', htf: '1d', pairLabel: '4h＋1d',
+        tf: '4h', htf: '1d', pairLabel: '4h＋1d', entryStyle: style, styleLabel,
         rangeLabel: '7日區間', longLabel: '4h', htfLabel: '1d',
         shortBars: 42, prevBars: 42, longBars: 84, volBars: 12,
-        band: { minPct: 1.4, maxPct: 16.0, clusterTol: 0.009, idealMin: 2.4, idealMax: 8.5, okMin: 1.6, okMax: 12.0 },
-        atrRefScale: 0.52,
-        slBaseMult: 0.78, slMin: 1.4, slMax: 4.5,
-        fallbackMult: 1.0, fallbackMin: 2.5, fallbackMax: 7.5,
+        band, atrRefScale: 0.52,
+        slBaseMult: 0.60, slMin: 1.05, slMax: 2.6,
+        fallbackMult: style === 'close' ? 0.45 : style === 'deep' ? 1.40 : 0.85,
         nearTag: '近7日高點', farTag: '近14日前高', nearLowTag: '近7日低點', farLowTag: '近14日前低',
         vwapTag: '7日均價帶'
       };
     }
     return {
-      tf: '1h', htf: '4h', pairLabel: '1h＋4h',
+      tf: '1h', htf: '4h', pairLabel: '1h＋4h', entryStyle: style, styleLabel,
       rangeLabel: '48h 區間', longLabel: '1h', htfLabel: '4h',
       shortBars: 48, prevBars: 24, longBars: 120, volBars: 12,
-      band: { minPct: 0.8, maxPct: 11.0, clusterTol: 0.0065, idealMin: 1.5, idealMax: 5.8, okMin: 1.0, okMax: 7.8 },
-      atrRefScale: 1.0,
-      slBaseMult: 0.72, slMin: 0.9, slMax: 3.2,
-      fallbackMult: 1.05, fallbackMin: 1.8, fallbackMax: 5.2,
+      band, atrRefScale: 1.0,
+      slBaseMult: 0.68, slMin: 0.80, slMax: 2.0,
+      fallbackMult: style === 'close' ? 0.55 : style === 'deep' ? 1.50 : 0.95,
       nearTag: '近2天高點', farTag: '近5天前高', nearLowTag: '近2天低點', farLowTag: '近5天前低',
       vwapTag: '2日均價帶'
     };
@@ -6177,11 +6526,13 @@
     return safeLev;
   }
 
-  function computePlannedOrdersForSymbol(symbol, baseCandles, htfCandles, gamePrice, riskCfg, macro, tfMode = '1h', spotScore = null) {
+  function computePlannedOrdersForSymbol(symbol, baseCandles, htfCandles, gamePrice, riskCfg, macro, tfMode = '1h', spotScore = null, entryStyle = 'close', btcContext = null) {
     const ticker = symbol.replace(/USDT$/i, '');
-    const tfCfg = getPlanTfProfile(tfMode);
+    const tfCfg = getPlanTfProfile(tfMode, entryStyle);
+    const activeTpMode = settings.ex.planTpMode === 'tp2' ? 'tp2' : 'tp1';
     const fngVal = macro?.fngValue;
     const fundingPct = macro?.fundingMap?.[symbol] ?? null;
+    const posData = macro?.positioningMap?.[symbol] || null;
     const slRoiCapCfg = Number(riskCfg.slRoiCap) || 40;
     const tpRoiCapCfg = Number(riskCfg.tpRoiCap) || 120;
     const levFullAtr = Number(riskCfg.levFullAtrPct) || 1.2;
@@ -6189,26 +6540,37 @@
     const hasKlines = Array.isArray(baseCandles) && baseCandles.length >= 24;
 
     if (!hasKlines) {
-      // 遊戲盤面備援：依現價與經驗波動比例產生掛單，統一以 ROI 反推價位
+      // 遊戲盤面備援：依現價、週期與掛單距離估算
       const price = gamePrice || 0;
       if (!price) return null;
-      const multTf = tfMode === '4h' ? 1.45 : tfMode === '15m' ? 0.65 : 1.0;
-      const basePct = (symbol === 'BTCUSDT' ? 2.4 : symbol === 'ETHUSDT' ? 3.0 : 3.8) * multTf;
+      const basePct = Number(((tfCfg.band.idealMin + tfCfg.band.idealMax) / 2).toFixed(2));
       const lev = riskCfg.baseLev;
-      const slMove = Math.max(tfCfg.slMin, Math.min(tfCfg.slMax, basePct * 0.55 * (riskCfg.slMult / 1.5)));
+      const slMove = Math.max(tfCfg.slMin, Math.min(tfCfg.slMax, basePct * 0.85 * (riskCfg.slMult / 1.5)));
       const effSlCap = Math.max(8, Math.min(slRoiCapCfg, Math.floor(calcEstLiqPct(lev) * lev * 0.72)));
       const beRoi = lev * EX_FEE_RATE_SIDE * 2 * 100;
       const slRoiPct = Math.max(8, Math.min(effSlCap, Math.round(slMove * lev)));
-      const minTpRoi = Math.max(Math.round(slRoiPct * Math.max(1.5, riskCfg.rr * 0.85)), Math.ceil(beRoi * 2.5));
-      const tpRoiPct = Math.max(minTpRoi, Math.min(tpRoiCapCfg, Math.round(slMove * riskCfg.rr * lev)));
+      const minTp1Roi = Math.max(Math.ceil(beRoi * 3.0), Math.round(slRoiPct * 1.30));
+      const tp1RoiPct = Math.max(minTp1Roi, Math.min(tpRoiCapCfg, Math.round(slMove * (riskCfg.tp1Rr || 1.40) * lev)));
+      const tp2RoiPct = Math.max(tp1RoiPct + Math.max(6, Math.round(slRoiPct * 0.40)), Math.min(tpRoiCapCfg, Math.round(slMove * (riskCfg.tp2Rr || 1.95) * lev)));
+      const tpRoiPct = activeTpMode === 'tp2' ? tp2RoiPct : tp1RoiPct;
       const realRr = Number(((tpRoiPct - beRoi) / (slRoiPct + beRoi)).toFixed(2));
+      const realRr1 = Number(((tp1RoiPct - beRoi) / (slRoiPct + beRoi)).toFixed(2));
+      const realRr2 = Number(((tp2RoiPct - beRoi) / (slRoiPct + beRoi)).toFixed(2));
+      const needWinRate = Math.round(((slRoiPct + beRoi) / (tpRoiPct + slRoiPct)) * 100);
 
       const buildSimple = side => {
         const isShort = side === 'short';
         const trig = roundTriggerPrice(price * (isShort ? (1 + basePct / 100) : (1 - basePct / 100)));
+        const mkP = roi => roundTriggerPrice(trig * (isShort ? (1 - roi / (lev * 100)) : (1 + roi / (lev * 100))));
         const slPrice = roundTriggerPrice(trig * (isShort ? (1 + slRoiPct / (lev * 100)) : (1 - slRoiPct / (lev * 100))));
-        const tpPrice = roundTriggerPrice(trig * (isShort ? (1 - tpRoiPct / (lev * 100)) : (1 + tpRoiPct / (lev * 100))));
-        const scoreParts = { trend: 12, confluence: 9, distance: 11, sentiment: 8, rrMomentum: realRr >= 1.8 ? 8 : 5 };
+        const tp1Price = mkP(tp1RoiPct);
+        const tp2Price = mkP(tp2RoiPct);
+        const tpPrice = activeTpMode === 'tp2' ? tp2Price : tp1Price;
+        let beTriggerRoiPct = Math.max(Math.ceil(beRoi * 2.0), Math.round(tp1RoiPct * 0.58));
+        if (beTriggerRoiPct >= tp1RoiPct) beTriggerRoiPct = Math.max(Math.ceil(beRoi * 1.5), tp1RoiPct - 2);
+        const beTriggerPrice = mkP(beTriggerRoiPct);
+        const bePrice = mkP(beRoi * 1.1);
+        const scoreParts = { trend: 12, confluence: 9, distance: 15, sentiment: 8, rrMomentum: realRr >= 1.25 ? 9 : 6 };
         const planScore = Math.max(5, Math.min(98, scoreParts.trend + scoreParts.confluence + scoreParts.distance + scoreParts.sentiment + scoreParts.rrMomentum));
         const graded = gradeFromPlanScore(planScore);
         return {
@@ -6216,21 +6578,24 @@
           symbol, ticker, side,
           title: isShort ? `漲到 ${formatExPrice(trig)} 預約買空` : `跌到 ${formatExPrice(trig)} 預約買多`,
           priority: graded.priority,
-          priorityLabel: `${graded.label}`,
+          priorityLabel: graded.label,
           grade: graded.grade,
           planScore,
           scoreParts,
           triggerPrice: trig,
           distPct: Number((isShort ? basePct : -basePct).toFixed(2)),
+          fillProbLabel: '中（備援估算）',
           leverage: lev,
           levReason: '備援模式・基準倍率',
           margin: 0, marginPct: 0, allocRole: '',
-          tpPrice, slPrice, tpRoiPct, slRoiPct,
+          tpPrice, tp1Price, tp2Price, slPrice,
+          tpRoiPct, tp1RoiPct, tp2RoiPct, slRoiPct, activeTpMode,
+          beTriggerRoiPct, beTriggerPrice, bePrice,
           rr: Number((tpRoiPct / slRoiPct).toFixed(2)),
-          realRr,
+          realRr, realRr1, realRr2, needWinRate,
           estProfit: 0, estLoss: 0,
           confluenceCount: 1,
-          reasons: [isShort ? `依近況波動估計高檔壓力（約 +${basePct.toFixed(1)}%）` : `依近況波動估計低檔支撐（約 -${basePct.toFixed(1)}%）`],
+          reasons: [isShort ? `依經驗波動估計壓力位（約 +${basePct.toFixed(1)}%）` : `依經驗波動估計支撐位（約 -${basePct.toFixed(1)}%）`],
           existingWarning: '',
           _edgeScore: 0
         };
@@ -6238,13 +6603,18 @@
 
       return {
         symbol, ticker, price, htfTrend: '僅24h估算',
+        regime: 'transition', regimeLabel: '備援估算', adx: null, expectedSwingPct: basePct * 1.5,
+        compressionLabel: '—',
         tfMode, tfPairLabel: tfCfg.pairLabel, rangeLabel: tfCfg.rangeLabel,
+        entryStyle: tfCfg.entryStyle, styleLabel: tfCfg.styleLabel,
         lowRange: price * (1 - basePct / 100),
         highRange: price * (1 + basePct / 100),
         low48h: price * (1 - basePct / 100),
         high48h: price * (1 + basePct / 100),
         vwapRange: price,
         fundingRate: fundingPct,
+        oiChangePct: posData?.oiChangePct ?? null,
+        lsRatio: posData?.lsRatio ?? null,
         rangeNote: '無法取得外部 K 線，改用經驗波動比例估算',
         orders: [buildSimple('short'), buildSimple('long')]
       };
@@ -6270,7 +6640,7 @@
     const vwapRaw = calcVWAP(barsShort);
     const vwapRange = vwapRaw ? vwapRaw * scale : price;
 
-    // 經典 Pivot Point（由前一段完整區間計算）
+    // 經典 Pivot Point
     const pHigh = Math.max(...barsPrev.map(c => c.high)) * scale;
     const pLow = Math.min(...barsPrev.map(c => c.low)) * scale;
     const pClose = barsPrev[barsPrev.length - 1].close * scale;
@@ -6281,18 +6651,27 @@
     const pivotS2 = pivotP - (pHigh - pLow);
 
     const bbBase = calcBollinger(closesBase, 20, 2);
+    const bbInner = calcBollinger(closesBase, 20, 1.0);
+    const ema7Base = calcEMA(closesBase, 7);
+    const ema21Base = calcEMA(closesBase, 21);
     const ema50Base = closesBase.length >= 50 ? calcEMA(closesBase, 50) * scale : null;
     const atrBaseRaw = calcATR(baseCandles, 14);
     const atrBasePct = (atrBaseRaw && klineLast > 0) ? (atrBaseRaw / klineLast) * 100 : (tfMode === '4h' ? 2.2 : tfMode === '15m' ? 0.65 : 1.0);
-    const atrNormPct = atrBasePct * tfCfg.atrRefScale; // 統一換算至約 1h 等效波動率供槓桿判定
+    const atrNormPct = atrBasePct * tfCfg.atrRefScale;
 
-    // 本週期自身均線方向（用來搭配高一級趨勢確認雙重共振）
-    const baseEma7 = calcEMA(closesBase, 7);
-    const baseEma21 = calcEMA(closesBase, 21);
-    const baseBull = baseEma7 != null && baseEma21 != null ? (baseEma7 > baseEma21 ? 1 : -1) : 0;
+    // 新加入體制與結構變數
+    const adxInfo = calcADX(baseCandles, 14) || { adx: 22, plusDI: 20, minusDI: 20, regime: 'transition', regimeLabel: '轉折整理' };
+    const obvInfo = calcOBVTrend(baseCandles, 20);
+    const rsiDiv = calcRsiDivergence(baseCandles, 28);
+    const candleM = calcCandleMetrics(baseCandles, tfMode);
+    const swings = detectSwingLevels(baseCandles, 2, 2, 54);
+    const isTrend = adxInfo.regime === 'trend';
+    const isRange = adxInfo.regime === 'range';
+
+    const baseBull = ema7Base != null && ema21Base != null ? (ema7Base > ema21Base ? 1 : -1) : 0;
 
     let htfTrend = '震盪';
-    let htfScore = 0; // >0 偏多, <0 偏空
+    let htfScore = 0;
     let bbHtfUpper = null;
     let bbHtfLower = null;
     let ema21Htf = null;
@@ -6314,62 +6693,85 @@
       }
     }
 
-    // 成交量變化評估
-    const recentVol = barsShort.slice(-tfCfg.volBars).reduce((s, c) => s + (c.vol || 0), 0);
-    const prevVol = barsShort.slice(0, tfCfg.volBars).reduce((s, c) => s + (c.vol || 0), 0);
-    const volRatio = prevVol > 0 ? recentVol / prevVol : 1;
+    // 依掛單距離風格調整權重：close 模式優先第一道均線／中軌／近期轉折點，deep 模式優先外側極端
+    const st = tfCfg.entryStyle;
+    const wNearPullback = st === 'close' ? 3.1 : st === 'balanced' ? 2.2 : 1.0;
+    const wSwing = st === 'close' ? 2.9 : st === 'balanced' ? 2.4 : 1.6;
+    const wMidPivot = st === 'close' ? 2.8 : st === 'balanced' ? 2.3 : 1.2;
+    const wExtreme = st === 'close' ? 1.5 : st === 'balanced' ? 2.6 : 3.2;
+
+    const ema7S = ema7Base ? ema7Base * scale : null;
+    const ema21S = ema21Base ? ema21Base * scale : null;
+    const bbMidS = bbBase ? bbBase.mid * scale : null;
+    const nearSwingHigh = swings.highs.find(h => h.price * scale > price * (1 + tfCfg.band.minPct / 100));
+    const nearSwingLow = swings.lows.find(l => l.price * scale < price * (1 - tfCfg.band.minPct / 100));
 
     // 阻力候選（預約買空）
     const resCands = [
-      { price: highShort, weight: 3.0, tag: tfCfg.nearTag },
-      { price: highLong, weight: 2.2, tag: tfCfg.farTag },
-      { price: pivotR1, weight: 2.4, tag: 'R1壓力位' },
-      { price: pivotR2, weight: 1.8, tag: 'R2強壓力' },
-      { price: bbBase ? bbBase.upper * scale : null, weight: 1.8, tag: `${tfCfg.longLabel}布林上軌` },
-      { price: bbHtfUpper, weight: 2.5, tag: `${tfCfg.htfLabel}布林上軌` },
-      { price: ema50Base && ema50Base > price ? ema50Base : null, weight: 1.4, tag: `${tfCfg.longLabel}均線壓力` },
-      { price: ema21Htf && ema21Htf > price ? ema21Htf : null, weight: 1.9, tag: `${tfCfg.htfLabel}均線壓力` },
-      { price: vwapRange > price * (1 + tfCfg.band.minPct / 100) ? vwapRange : null, weight: 1.5, tag: tfCfg.vwapTag }
+      { price: ema7S && ema7S > price ? ema7S : null, weight: wNearPullback * 0.85, tag: `${tfCfg.longLabel} EMA7壓力` },
+      { price: ema21S && ema21S > price ? ema21S : null, weight: wNearPullback, tag: `${tfCfg.longLabel} EMA21壓力` },
+      { price: bbMidS && bbMidS > price ? bbMidS : null, weight: wNearPullback * 0.88, tag: '布林中軌壓力' },
+      { price: bbInner && bbInner.upper * scale > price ? bbInner.upper * scale : null, weight: wNearPullback * 0.92, tag: '布林1σ壓力' },
+      { price: nearSwingHigh ? nearSwingHigh.price * scale : null, weight: wSwing, tag: '近波段高點' },
+      { price: pivotP > price ? pivotP : null, weight: wMidPivot * 0.9, tag: 'Pivot中軸' },
+      { price: vwapRange > price ? vwapRange : null, weight: wMidPivot, tag: tfCfg.vwapTag },
+      { price: pivotR1, weight: wMidPivot * 0.95, tag: 'R1壓力位' },
+      { price: bbBase ? bbBase.upper * scale : null, weight: st === 'close' ? 1.9 : 2.3, tag: `${tfCfg.longLabel}布林上軌` },
+      { price: ema50Base && ema50Base > price ? ema50Base : null, weight: 1.8, tag: `${tfCfg.longLabel}均線壓力` },
+      { price: ema21Htf && ema21Htf > price ? ema21Htf : null, weight: 2.0, tag: `${tfCfg.htfLabel}均線壓力` },
+      { price: highShort, weight: wExtreme, tag: tfCfg.nearTag },
+      { price: pivotR2, weight: wExtreme * 0.85, tag: 'R2強壓力' },
+      { price: bbHtfUpper, weight: wExtreme * 0.9, tag: `${tfCfg.htfLabel}布林上軌` },
+      { price: highLong, weight: wExtreme * 0.8, tag: tfCfg.farTag }
     ];
 
     // 支撐候選（預約買多）
     const supCands = [
-      { price: lowShort, weight: 3.0, tag: tfCfg.nearLowTag },
-      { price: lowLong, weight: 2.2, tag: tfCfg.farLowTag },
-      { price: pivotS1, weight: 2.4, tag: 'S1支撐位' },
-      { price: pivotS2, weight: 1.8, tag: 'S2強支撐' },
-      { price: bbBase ? bbBase.lower * scale : null, weight: 1.8, tag: `${tfCfg.longLabel}布林下軌` },
-      { price: bbHtfLower, weight: 2.5, tag: `${tfCfg.htfLabel}布林下軌` },
-      { price: ema50Base && ema50Base < price ? ema50Base : null, weight: 1.4, tag: `${tfCfg.longLabel}均線支撐` },
-      { price: ema21Htf && ema21Htf < price ? ema21Htf : null, weight: 1.9, tag: `${tfCfg.htfLabel}均線支撐` },
-      { price: vwapRange < price * (1 - tfCfg.band.minPct / 100) ? vwapRange : null, weight: 1.5, tag: tfCfg.vwapTag }
+      { price: ema7S && ema7S < price ? ema7S : null, weight: wNearPullback * 0.85, tag: `${tfCfg.longLabel} EMA7支撐` },
+      { price: ema21S && ema21S < price ? ema21S : null, weight: wNearPullback, tag: `${tfCfg.longLabel} EMA21支撐` },
+      { price: bbMidS && bbMidS < price ? bbMidS : null, weight: wNearPullback * 0.88, tag: '布林中軌支撐' },
+      { price: bbInner && bbInner.lower * scale < price ? bbInner.lower * scale : null, weight: wNearPullback * 0.92, tag: '布林1σ支撐' },
+      { price: nearSwingLow ? nearSwingLow.price * scale : null, weight: wSwing, tag: '近波段低點' },
+      { price: pivotP < price ? pivotP : null, weight: wMidPivot * 0.9, tag: 'Pivot中軸' },
+      { price: vwapRange < price ? vwapRange : null, weight: wMidPivot, tag: tfCfg.vwapTag },
+      { price: pivotS1, weight: wMidPivot * 0.95, tag: 'S1支撐位' },
+      { price: bbBase ? bbBase.lower * scale : null, weight: st === 'close' ? 1.9 : 2.3, tag: `${tfCfg.longLabel}布林下軌` },
+      { price: ema50Base && ema50Base < price ? ema50Base : null, weight: 1.8, tag: `${tfCfg.longLabel}均線支撐` },
+      { price: ema21Htf && ema21Htf < price ? ema21Htf : null, weight: 2.0, tag: `${tfCfg.htfLabel}均線支撐` },
+      { price: lowShort, weight: wExtreme, tag: tfCfg.nearLowTag },
+      { price: pivotS2, weight: wExtreme * 0.85, tag: 'S2強支撐' },
+      { price: bbHtfLower, weight: wExtreme * 0.9, tag: `${tfCfg.htfLabel}布林下軌` },
+      { price: lowLong, weight: wExtreme * 0.8, tag: tfCfg.farLowTag }
     ];
 
-    let shortCluster = clusterLevelCandidates(resCands, price, 'short', tfCfg.band);
-    let longCluster = clusterLevelCandidates(supCands, price, 'long', tfCfg.band);
+    let shortCluster = clusterLevelCandidates(resCands, price, 'short', tfCfg.band, tfCfg.entryStyle);
+    let longCluster = clusterLevelCandidates(supCands, price, 'long', tfCfg.band, tfCfg.entryStyle);
 
-    // ATR 安全保底（依週期動態調整）
-    const fallbackDistPct = Math.max(tfCfg.fallbackMin, Math.min(tfCfg.fallbackMax, atrBasePct * tfCfg.fallbackMult));
+    // 保底距離嚴格夾在當前掛單風格的 idealMin ~ idealMax 內，避免再次推太遠！
+    const fallbackDistPct = Number(Math.max(
+      tfCfg.band.idealMin,
+      Math.min(tfCfg.band.idealMax, atrBasePct * tfCfg.fallbackMult)
+    ).toFixed(2));
     if (!shortCluster) {
       shortCluster = {
         center: price * (1 + fallbackDistPct / 100),
-        tags: [`波動估算 +${fallbackDistPct.toFixed(1)}%`],
-        weight: 1.5,
+        tags: [`${tfCfg.styleLabel}估算 +${fallbackDistPct.toFixed(1)}%`],
+        weight: 1.8,
         distAbs: fallbackDistPct
       };
     }
     if (!longCluster) {
       longCluster = {
         center: price * (1 - fallbackDistPct / 100),
-        tags: [`波動估算 -${fallbackDistPct.toFixed(1)}%`],
-        weight: 1.5,
+        tags: [`${tfCfg.styleLabel}估算 -${fallbackDistPct.toFixed(1)}%`],
+        weight: 1.8,
         distAbs: fallbackDistPct
       };
     }
 
-    // 決定「預約買空」與「預約買多」的順逆勢加權（高週期趨勢＋情緒＋資金費率）
-    let shortEdge = (htfScore < 0 ? 2 : htfScore > 0 ? -1 : 0);
-    let longEdge = (htfScore > 0 ? 2 : htfScore < 0 ? -1 : 0);
+    // 決定「預約買空」與「預約買多」的順逆勢加權（體制感知＋情緒＋費率＋OI/多空比）
+    let shortEdge = isRange ? 0 : (htfScore < 0 ? 2 : htfScore > 0 ? -1 : 0);
+    let longEdge = isRange ? 0 : (htfScore > 0 ? 2 : htfScore < 0 ? -1 : 0);
     if (fngVal != null) {
       if (fngVal >= 72) shortEdge += 1;
       else if (fngVal <= 28) longEdge += 1;
@@ -6378,6 +6780,10 @@
       if (fundingPct >= 0.03) shortEdge += 1;
       if (fundingPct <= -0.02) longEdge += 1;
     }
+    if (posData?.lsRatio != null) {
+      if (posData.lsRatio >= 2.0) shortEdge += 1;
+      else if (posData.lsRatio <= 0.65) longEdge += 1;
+    }
 
     const buildOrder = (side, cluster, edgeScore) => {
       const isShort = side === 'short';
@@ -6385,39 +6791,52 @@
       const distPct = ((trig - price) / price) * 100;
       const distAbs = Math.abs(distPct);
 
-      // 先依週期 ATR 與風險偏好決定理想止損／止盈價距
+      // 1) 合理止損價距（貼近實際波動，不被單次巨震嚇到無限拉寬）
       const slMovePct = Math.max(tfCfg.slMin, Math.min(tfCfg.slMax, atrBasePct * tfCfg.slBaseMult * (riskCfg.slMult / 1.5)));
-      let tpMovePct = slMovePct * riskCfg.rr;
 
-      // 依風險偏好控制均價／Pivot 干預：保守/穩健可對齊回測，積極/進攻只延伸、不提前縮小止盈！
-      const oppRef = isShort ? Math.min(vwapRange, pivotP) : Math.max(vwapRange, pivotP);
-      if (oppRef > 0) {
-        const refDist = isShort
-          ? ((trig - oppRef) / trig) * 100
-          : ((oppRef - trig) / trig) * 100;
-        if (riskCfg.allowVwapShrink) {
-          if (refDist >= slMovePct * 1.5 && refDist <= slMovePct * 3.0) {
-            tpMovePct = refDist;
-          }
-        } else if (refDist >= slMovePct * riskCfg.rr && refDist <= slMovePct * 3.5) {
-          tpMovePct = refDist;
+      // 2) 體制自適應雙階止盈（TP1 穩健鎖利 / TP2 波段目標）
+      const adj1 = isRange ? -0.10 : (isTrend ? 0.10 : 0.0);
+      const adj2 = isRange ? -0.20 : (isTrend ? 0.15 : 0.0);
+      const tp1RrTarget = Math.max(1.25, (Number(riskCfg.tp1Rr) || 1.40) + adj1);
+      const tp2RrTarget = Math.max(tp1RrTarget + 0.40, (Number(riskCfg.tp2Rr) || 1.95) + adj2);
+
+      // 預期可達波動上限（用真實近期振幅限制 TP1，解決「漲不到 TP 就拉回止損」）
+      const tp1ExpCap = candleM.expectedSwingPct * (isRange ? 0.78 : 0.95);
+      const tp2ExpCap = candleM.expectedSwingPct * (isRange ? 1.20 : 1.55);
+
+      let tp1MovePct = Math.max(slMovePct * 1.25, 0.30, Math.min(slMovePct * tp1RrTarget, tp1ExpCap));
+      // 嘗試將 TP1 對齊至第一道反彈目標（VWAP / Pivot P / 布林中軌），但必須高於最低 RR 與手續費門檻
+      const innerRefs = [vwapRange, pivotP, bbMidS].filter(v => Number.isFinite(v) && v > 0);
+      const validInnerDists = innerRefs
+        .map(v => isShort ? ((trig - v) / trig) * 100 : ((v - trig) / trig) * 100)
+        .filter(d => d >= Math.max(0.32, slMovePct * 1.22) && d <= tp1MovePct);
+      if (validInnerDists.length) {
+        tp1MovePct = Math.max(...validInnerDists);
+      }
+
+      let tp2MovePct = Math.max(tp1MovePct * 1.32, Math.min(slMovePct * tp2RrTarget, Math.max(tp1MovePct * 1.32, tp2ExpCap)));
+      const outerRef = isShort ? (bbBase ? bbBase.lower * scale : pivotS1) : (bbBase ? bbBase.upper * scale : pivotR1);
+      if (outerRef > 0) {
+        const od = isShort ? ((trig - outerRef) / trig) * 100 : ((outerRef - trig) / trig) * 100;
+        if (od >= tp1MovePct * 1.28 && od <= slMovePct * (tp2RrTarget + 0.35)) {
+          tp2MovePct = od;
         }
       }
 
-      // 動態槓桿（以 1h 等效波動率判定，並嚴格做強平距離安全降檔）
+      // 3) 動態槓桿 + 防強平降檔
       let lev = riskCfg.baseLev;
       let levReason = '常規波動';
       if (edgeScore >= 2 && atrNormPct <= levFullAtr) {
         lev = riskCfg.maxLev;
         levReason = '順勢低波動';
-      } else if (edgeScore <= -1) {
+      } else if (edgeScore <= -1 && !isRange) {
         lev = 5;
         levReason = '逆勢防禦降槓桿';
       } else if (atrNormPct >= levDropAtr) {
         lev = 5;
         levReason = `高波動降槓桿 (${tfCfg.longLabel} ATR ${atrBasePct.toFixed(1)}%)`;
       } else if (edgeScore < 2 && riskCfg.maxLev > riskCfg.baseLev) {
-        levReason = '訊號/情緒未共振';
+        levReason = isRange ? '震盪盤・保底' : '訊號/情緒未共振';
       }
       if (!EX_LEVERAGES.includes(lev)) lev = 5;
 
@@ -6427,84 +6846,118 @@
         levReason = `防強平降為 ${lev}x`;
       }
 
-      // 統一基準：先夾值整數 ROI%，再用同一組 ROI% 反推 slPrice / tpPrice，杜絕數字落差！
+      // 4) 統一以夾值整數 ROI% 反推所有價位（確保卡片 % === 實際價格變動 %）
       const effSlCap = Math.max(8, Math.min(slRoiCapCfg, Math.floor(calcEstLiqPct(lev) * lev * 0.72)));
       const beRoi = lev * EX_FEE_RATE_SIDE * 2 * 100;
       const slRoiPct = Math.max(8, Math.min(effSlCap, Math.round(slMovePct * lev)));
-      const minTpRoi = Math.max(Math.round(slRoiPct * Math.max(1.5, riskCfg.rr * 0.85)), Math.ceil(beRoi * 2.5));
-      const tpRoiPct = Math.max(minTpRoi, Math.min(tpRoiCapCfg, Math.round(tpMovePct * lev)));
-      const slPrice = roundTriggerPrice(trig * (isShort ? (1 + slRoiPct / (lev * 100)) : (1 - slRoiPct / (lev * 100))));
-      const tpPrice = roundTriggerPrice(trig * (isShort ? (1 - tpRoiPct / (lev * 100)) : (1 + tpRoiPct / (lev * 100))));
-      const realRr = Number(((tpRoiPct - beRoi) / (slRoiPct + beRoi)).toFixed(2));
+      const minTp1Roi = Math.max(Math.ceil(beRoi * 3.0), Math.round(slRoiPct * 1.30));
+      const tp1RoiPct = Math.max(minTp1Roi, Math.min(tpRoiCapCfg, Math.round(tp1MovePct * lev)));
+      const tp2RoiPct = Math.max(tp1RoiPct + Math.max(6, Math.round(slRoiPct * 0.40)), Math.min(tpRoiCapCfg, Math.round(tp2MovePct * lev)));
+      const tpRoiPct = activeTpMode === 'tp2' ? tp2RoiPct : tp1RoiPct;
 
-      // ===== 0～100 掛單推薦評分（5 維度拆解） =====
-      // 1) 趨勢一致性 (0~28)
+      const mkP = roi => roundTriggerPrice(trig * (isShort ? (1 - roi / (lev * 100)) : (1 + roi / (lev * 100))));
+      const slPrice = roundTriggerPrice(trig * (isShort ? (1 + slRoiPct / (lev * 100)) : (1 - slRoiPct / (lev * 100))));
+      const tp1Price = mkP(tp1RoiPct);
+      const tp2Price = mkP(tp2RoiPct);
+      const tpPrice = activeTpMode === 'tp2' ? tp2Price : tp1Price;
+
+      // 保本上移提醒（避免賺錢一段卻拉回打止損）
+      let beTriggerRoiPct = Math.max(Math.ceil(beRoi * 2.0), Math.round(tp1RoiPct * 0.58));
+      if (beTriggerRoiPct >= tp1RoiPct) beTriggerRoiPct = Math.max(Math.ceil(beRoi * 1.5), tp1RoiPct - 2);
+      const beTriggerPrice = mkP(beTriggerRoiPct);
+      const bePrice = mkP(beRoi * 1.1);
+
+      const realRr = Number(((tpRoiPct - beRoi) / (slRoiPct + beRoi)).toFixed(2));
+      const realRr1 = Number(((tp1RoiPct - beRoi) / (slRoiPct + beRoi)).toFixed(2));
+      const realRr2 = Number(((tp2RoiPct - beRoi) / (slRoiPct + beRoi)).toFixed(2));
+      const needWinRate = Math.round(((slRoiPct + beRoi) / (tpRoiPct + slRoiPct)) * 100);
+
+      // 預估過夜成交機率（進場距離 ÷ 近期預期可達振幅）
+      const reachRatio = distAbs / Math.max(0.4, candleM.expectedSwingPct);
+      const fillProbLabel = reachRatio <= 0.48 ? '高（易成交）'
+        : reachRatio <= 0.88 ? '中（過夜有機會）' : '偏低（需大波動）';
+
+      // ===== 0～100 掛單推薦評分（5 維度・體制自適應） =====
+      // 1) 趨勢／體制匹配 (0~26)
       const alignedHtf = (isShort && htfScore < 0) || (!isShort && htfScore > 0);
       const againstHtf = (isShort && htfScore > 0) || (!isShort && htfScore < 0);
-      const alignedBase = (isShort && baseBull < 0) || (!isShort && baseBull > 0);
-      const againstBase = (isShort && baseBull > 0) || (!isShort && baseBull < 0);
-      let sTrend = alignedHtf ? 26 : againstHtf ? 4 : 14;
-      if (alignedBase) sTrend += 2;
-      else if (againstBase) sTrend -= 2;
-      sTrend = Math.max(0, Math.min(28, sTrend));
+      const alignedDI = (isShort && adxInfo.minusDI > adxInfo.plusDI) || (!isShort && adxInfo.plusDI > adxInfo.minusDI);
+      let sTrend = isRange ? 18 : (alignedHtf ? 22 : againstHtf ? 5 : 13);
+      if (isTrend && alignedDI) sTrend += 3;
+      else if (isTrend && !alignedDI) sTrend -= 2;
+      if (btcCtx && symbol !== 'BTCUSDT') {
+        const btcSupports = (isShort && btcCtx.score <= 42) || (!isShort && btcCtx.score >= 58);
+        const btcOpposes = (isShort && btcCtx.score >= 66) || (!isShort && btcCtx.score <= 34);
+        if (btcSupports) sTrend += 2;
+        else if (btcOpposes) sTrend -= 3;
+      }
+      sTrend = Math.max(0, Math.min(26, sTrend));
 
-      // 2) 共振支撐壓力強度 (0~24)
-      const sConf = Math.max(6, Math.min(24, Math.round(6 + (cluster.weight || 1.5) * 2.2)));
+      // 2) 共振支撐壓力強度 (0~22)
+      const sConf = Math.max(6, Math.min(22, Math.round(5 + (cluster.weight || 1.5) * 2.1)));
 
-      // 3) 進場距離合理性 (0~16)
+      // 3) 成交可達性 (0~20)
       const b = tfCfg.band;
-      const sDist = (distAbs >= b.idealMin && distAbs <= b.idealMax) ? 16
-        : (distAbs >= b.okMin && distAbs <= b.okMax) ? 11 : 5;
+      let sDist = (distAbs >= b.idealMin && distAbs <= b.idealMax) ? 14
+        : (distAbs >= b.okMin && distAbs <= b.okMax) ? 10 : 5;
+      if (reachRatio <= 0.48) sDist += 6;
+      else if (reachRatio <= 0.88) sDist += 3;
+      sDist = Math.max(0, Math.min(20, sDist));
 
-      // 4) 市場情緒與資金費率 (0~16)
+      // 4) 情緒、資金費率與持倉比 (0~16)
       let sSent = 8;
       if (fundingPct != null) {
-        if (isShort) {
-          if (fundingPct >= 0.03) sSent += 4;
-          else if (fundingPct <= -0.02) sSent -= 3;
-        } else {
-          if (fundingPct <= -0.02) sSent += 4;
-          else if (fundingPct >= 0.03) sSent -= 3;
-        }
+        if (isShort) { if (fundingPct >= 0.03) sSent += 3; else if (fundingPct <= -0.02) sSent -= 3; }
+        else { if (fundingPct <= -0.02) sSent += 3; else if (fundingPct >= 0.03) sSent -= 3; }
       }
       if (fngVal != null) {
-        if (isShort) {
-          if (fngVal >= 72) sSent += 4;
-          else if (fngVal <= 25) sSent -= 3;
-        } else {
-          if (fngVal <= 28) sSent += 4;
-          else if (fngVal >= 75) sSent -= 3;
-        }
+        if (isShort) { if (fngVal >= 72) sSent += 3; else if (fngVal <= 25) sSent -= 2; }
+        else { if (fngVal <= 28) sSent += 3; else if (fngVal >= 75) sSent -= 2; }
+      }
+      if (posData?.lsRatio != null) {
+        if (isShort) { if (posData.lsRatio >= 2.0) sSent += 2; else if (posData.lsRatio <= 0.65) sSent -= 2; }
+        else { if (posData.lsRatio <= 0.65) sSent += 2; else if (posData.lsRatio >= 2.0) sSent -= 2; }
       }
       sSent = Math.max(0, Math.min(16, sSent));
 
-      // 5) 扣費實質盈虧比與即時動能確認 (0~16)
-      let sRr = realRr >= 2.0 ? 10 : realRr >= 1.6 ? 7 : realRr >= 1.3 ? 4 : 1;
+      // 5) TP 品質、量能背離與即時動能確認 (0~16)
+      let sQual = realRr1 >= 1.25 ? 8 : realRr1 >= 1.05 ? 6 : 3;
       if (spotScore != null && Number.isFinite(spotScore)) {
         const spotAligned = (isShort && spotScore <= 42) || (!isShort && spotScore >= 58);
         const spotOpposite = (isShort && spotScore >= 66) || (!isShort && spotScore <= 34);
-        sRr += spotAligned ? 6 : spotOpposite ? 0 : 3;
+        sQual += spotAligned ? 4 : spotOpposite ? 0 : 2;
       } else {
-        sRr += 3;
+        sQual += 2;
       }
-      sRr = Math.max(0, Math.min(16, sRr));
+      if ((isShort && (rsiDiv === 'bear' || obvInfo.divergence === 'bear' || candleM.wickRejection === 'bear')) ||
+          (!isShort && (rsiDiv === 'bull' || obvInfo.divergence === 'bull' || candleM.wickRejection === 'bull'))) {
+        sQual += 4;
+      } else if ((isShort && obvInfo.bias === 'down') || (!isShort && obvInfo.bias === 'up')) {
+        sQual += 2;
+      }
+      sQual = Math.max(0, Math.min(16, sQual));
 
-      const scoreParts = { trend: sTrend, confluence: sConf, distance: sDist, sentiment: sSent, rrMomentum: sRr };
-      const planScore = Math.max(5, Math.min(98, sTrend + sConf + sDist + sSent + sRr));
+      const scoreParts = { trend: sTrend, confluence: sConf, distance: sDist, sentiment: sSent, rrMomentum: sQual };
+      const planScore = Math.max(5, Math.min(98, sTrend + sConf + sDist + sSent + sQual));
       const graded = gradeFromPlanScore(planScore);
 
       const reasons = [];
       reasons.push(`共振區：${cluster.tags.slice(0, 3).join(' ＋ ')}`);
-      if (isShort) {
-        if (htfScore < 0) reasons.push(`${tfCfg.htfLabel} 趨勢偏空，反彈到壓力區預約買空較順勢`);
-        else if (htfScore > 0) reasons.push(`${tfCfg.htfLabel} 趨勢偏多，此單屬高檔防禦短空，建議輕倉`);
-        if (fundingPct != null && fundingPct >= 0.03) reasons.push(`資金費率偏正 (${fundingPct.toFixed(3)}%)，追多擁擠易拉回`);
-        if (fngVal != null && fngVal >= 72) reasons.push(`市場偏貪婪 (${fngVal})，拉高遇壓機率上升`);
+      if (isRange) {
+        reasons.push(`${adxInfo.regimeLabel}（ADX ${adxInfo.adx}），宜高拋低吸並優先用 TP1 鎖利`);
+      } else if (isShort) {
+        if (htfScore < 0) reasons.push(`${tfCfg.htfLabel} 趨勢偏空，反彈壓力區預約買空較順勢`);
+        else if (htfScore > 0) reasons.push(`${tfCfg.htfLabel} 偏多，屬高檔短空防守單，建議輕倉`);
       } else {
-        if (htfScore > 0) reasons.push(`${tfCfg.htfLabel} 趨勢偏多，拉回到支撐區預約買多較順勢`);
-        else if (htfScore < 0) reasons.push(`${tfCfg.htfLabel} 趨勢偏空，屬跌深搶反彈，務必設好止損`);
-        if (fundingPct != null && fundingPct <= -0.02) reasons.push(`資金費率轉負 (${fundingPct.toFixed(3)}%)，急跌後易軋空反彈`);
-        if (fngVal != null && fngVal <= 28) reasons.push(`市場處於${macro.fngLabel} (${fngVal})，留意超跌反彈區`);
+        if (htfScore > 0) reasons.push(`${tfCfg.htfLabel} 趨勢偏多，拉回支撐區預約買多較順勢`);
+        else if (htfScore < 0) reasons.push(`${tfCfg.htfLabel} 偏空，屬跌深反彈單，建議用 TP1 快鎖利`);
+      }
+      if (rsiDiv === (isShort ? 'bear' : 'bull')) reasons.push(`偵測到 RSI ${isShort ? '頂' : '底'}背離輔助確認`);
+      else if (obvInfo.divergence === (isShort ? 'bear' : 'bull')) reasons.push(`量能 OBV 出現${isShort ? '頂' : '底'}背離警示`);
+      else if (fundingPct != null && ((isShort && fundingPct >= 0.03) || (!isShort && fundingPct <= -0.02))) {
+        reasons.push(`資金費率 ${fundingPct.toFixed(3)}% 擁擠，有利${isShort ? '回落' : '反彈'}`);
+      } else if (posData?.lsRatio != null && ((isShort && posData.lsRatio >= 2.0) || (!isShort && posData.lsRatio <= 0.65))) {
+        reasons.push(`散戶多空比 ${posData.lsRatio} 偏極端，留意反向洗盤`);
       }
 
       const existing = settings.ex.dryRun
@@ -6513,11 +6966,9 @@
       let existingWarning = '';
       if (existing) {
         const curDir = existing.side === 'long' ? '多單' : '空單';
-        if (existing.side !== side) {
-          existingWarning = `⚠️ 目前已有 ${ticker} ${curDir}，此為反向掛單，若觸發前未平倉可能會衝突。`;
-        } else {
-          existingWarning = `目前已有 ${ticker} 同向 ${curDir}，若掛此單觸發後將變成加倉。`;
-        }
+        existingWarning = existing.side !== side
+          ? `⚠️ 目前已有 ${ticker} ${curDir}，此為反向掛單，若觸發前未平倉可能會衝突。`
+          : `目前已有 ${ticker} 同向 ${curDir}，若掛此單觸發後將變成加倉。`;
       }
 
       return {
@@ -6531,12 +6982,15 @@
         scoreParts,
         triggerPrice: trig,
         distPct: Number(distPct.toFixed(2)),
+        fillProbLabel,
         leverage: lev,
         levReason,
         margin: 0, marginPct: 0, allocRole: '',
-        tpPrice, slPrice, tpRoiPct, slRoiPct,
+        tpPrice, tp1Price, tp2Price, slPrice,
+        tpRoiPct, tp1RoiPct, tp2RoiPct, slRoiPct, activeTpMode,
+        beTriggerRoiPct, beTriggerPrice, bePrice,
         rr: Number((tpRoiPct / slRoiPct).toFixed(2)),
-        realRr,
+        realRr, realRr1, realRr2, needWinRate,
         estProfit: 0, estLoss: 0,
         confluenceCount: cluster.tags.length,
         reasons: reasons.slice(0, 3),
@@ -6552,14 +7006,20 @@
 
     return {
       symbol, ticker, price, htfTrend,
+      regime: adxInfo.regime, regimeLabel: adxInfo.regimeLabel, adx: adxInfo.adx,
+      expectedSwingPct: candleM.expectedSwingPct,
+      compressionLabel: candleM.compressionLabel,
       tfMode, tfPairLabel: tfCfg.pairLabel, rangeLabel: tfCfg.rangeLabel,
+      entryStyle: tfCfg.entryStyle, styleLabel: tfCfg.styleLabel,
       lowRange: lowShort, highRange: highShort,
       low48h: lowShort, high48h: highShort,
       low5d: lowLong, high5d: highLong,
       vwapRange, vwap48h: vwapRange,
-      atrBasePct, atr4hPct: atrBasePct, volRatio,
+      atrBasePct, atr4hPct: atrBasePct, volRatio: candleM.volRatio,
       fundingRate: fundingPct,
-      rangeNote: volRatio >= 1.35 ? '近期量能明顯放大' : volRatio <= 0.7 ? '近期量能萎縮整理' : '量能平穩',
+      oiChangePct: posData?.oiChangePct ?? null,
+      lsRatio: posData?.lsRatio ?? null,
+      rangeNote: candleM.compressionLabel + (candleM.volRatio >= 1.35 ? '・放量' : candleM.volRatio <= 0.7 ? '・縮量' : ''),
       orders
     };
   }
@@ -6580,7 +7040,7 @@
     });
     bestPerCoin.sort((a, b) => (b.o.planScore - a.o.planScore) || (b.o.realRr - a.o.realRr));
 
-    // 2. 嚴格在 maxTotalPct 內依評分加權分配首批投注資金（預設只配 >= 55 分，若全低分僅建議觀望）
+    // 2. 嚴格在 maxTotalPct 內依評分加權分配首批投注資金（預設只配 >= 55 分）
     const eligible = bestPerCoin.filter(x => x.o.planScore >= 55);
     let totalPlanAllocated = 0;
     const pickedSet = new Set();
@@ -6603,7 +7063,7 @@
       });
     }
 
-    // 3. 補齊未被納入首批配置之單據的參考本金與手續費損益預估
+    // 3. 補齊參考本金與手續費損益預估
     plannedGroups.forEach(pg => pg.orders.forEach(o => {
       if (!pickedSet.has(o)) {
         const refM = balance >= 10000
@@ -6644,6 +7104,8 @@
         leverage: o.leverage,
         tpRoiPct: o.tpRoiPct,
         slRoiPct: o.slRoiPct,
+        distPct: o.distPct,
+        fillProbLabel: o.fillProbLabel,
         estNetProfit: o.estNetProfit,
         estNetLoss: o.estNetLoss,
         realRr: o.realRr
@@ -6784,7 +7246,8 @@
         `已全部填妥 ${order.symbol} 計劃委託表單：\n` +
         `• 按鈕狀態：${goLabel || dirLabel}｜觸發價：${order.triggerPrice} (#${trigInput.id || 'exTrigger'})\n` +
         `• 本金：${formatNumber(orderMargin)} 楓幣 ｜ 槓桿：${order.leverage}x\n` +
-        `• 止盈價：${order.tpPrice > 0 ? order.tpPrice : '未設'} ｜ 止損價：${order.slPrice > 0 ? order.slPrice : '無（爆倉歸零）'}\n` +
+        `• 止盈價 (${order.activeTpMode === 'tp2' ? 'TP2波段' : 'TP1鎖利'})：${order.tpPrice > 0 ? `${order.tpPrice} (+${order.tpRoiPct}%)` : '未設'} ｜ 止損價：${order.slPrice > 0 ? `${order.slPrice} (-${order.slRoiPct}%)` : '無（爆倉歸零）'}\n` +
+        (order.beTriggerPrice ? `• 保本提醒：到 ${order.beTriggerPrice} (+${order.beTriggerRoiPct}%) 可將 SL 拉至 ${order.bePrice} 保本\n` : '') +
         `• 預估手續費：${estFeeTxt}（來回估 ~${formatNumber(planFm.roundTripFee)}｜回本 ≥ +${planFm.breakEvenRoi}%）\n` +
         `• 回本門檻：+${planFm.breakEvenRoi}% ｜ 建議平倉 ≥ +${planFm.suggestMinTpRoi}%\n` +
         `• 扣費淨賺參考：${order.tpPrice > 0 ? `止盈淨 +${formatNumber(planFm.netTpProfit)}` : '止盈未設'} ｜ 強平參考：${estLiqTxt}${customLevNote}\n\n` +
@@ -6844,7 +7307,7 @@
     if (!an.items.length && !an.plannedOrders.length) return '';
     const riskLabel = EX_RISK_PROFILES[settings.ex.riskProfile]?.label || '穩健';
     const lines = [
-      `【交易所三幣量化報告 v${VERSION}】週期：${settings.ex.analysisTimeframe}｜風險偏好：${riskLabel}｜資料源：${an.sourceLabel}`,
+      `【交易所三幣量化報告 v${VERSION}】週期：${settings.ex.analysisTimeframe}｜掛單距離：${settings.ex.planEntryStyle === 'deep' ? '深水接針' : settings.ex.planEntryStyle === 'balanced' ? '標準波段' : '貼近快成交'}｜預設止盈：${settings.ex.planTpMode === 'tp2' ? 'TP2波段' : 'TP1鎖利'}｜風險偏好：${riskLabel}｜資料源：${an.sourceLabel}`,
       `可用餘額：${formatNumber(an.balanceSnapshot)} 楓幣｜即時建議總投入：${formatNumber(an.totalAllocated)} 楓幣｜保留備用金：${formatNumber(an.reserveCash)} 楓幣`
     ];
     if (an.macro.fngValue != null || an.macro.avgFundingPct != null) {
@@ -6868,7 +7331,7 @@
         }
         lines.push(`  理由：${it.reasonLines.join('；')}`);
         if (it.metrics.rsi != null) {
-          lines.push(`  技術數據：RSI=${it.metrics.rsi.toFixed(1)}｜大週期=${it.metrics.htfTrend}｜波動ATR=${it.metrics.atrPct.toFixed(2)}%｜支撐=${formatExPrice(it.supportPrice)}｜壓力=${formatExPrice(it.resistPrice)}`);
+          lines.push(`  技術數據：體制=${it.metrics.regimeLabel || '—'}(ADX ${it.metrics.adx ?? '—'})｜RSI=${it.metrics.rsi.toFixed(1)}｜大週期=${it.metrics.htfTrend}｜波動ATR=${it.metrics.atrPct.toFixed(2)}%｜預期振幅=${it.metrics.expectedSwingPct ?? '—'}%｜支撐=${formatExPrice(it.supportPrice)}｜壓力=${formatExPrice(it.resistPrice)}`);
         }
         if (it.existingAdvice) lines.push(`  現有持倉提示：${it.existingAdvice}`);
         lines.push('');
@@ -6886,7 +7349,7 @@
         lines.push(`● ${pg.ticker}（現價 ${formatExPrice(pg.price)}｜${hLabel}=${pg.htfTrend}｜${rLabel}=${formatExPrice(pg.lowRange ?? pg.low48h)}~${formatExPrice(pg.highRange ?? pg.high48h)}｜${pg.rangeNote}）`);
         pg.orders.forEach(o => {
           const pfm = calcFeeMeta(o.margin || calcOrderMargin(), o.leverage, o.tpRoiPct, o.slRoiPct);
-          lines.push(`  - [${o.planScore}分・${o.priorityLabel}・${o.allocRole || ''}] ${o.title}（距現價 ${o.distPct >= 0 ? '+' : ''}${o.distPct}%）｜本金 ${formatNumber(o.margin)}(${o.marginPct}%)｜${o.leverage}x｜來回費 ~${formatNumber(pfm.roundTripFee)}(回本+${pfm.breakEvenRoi}%)｜TP ${formatExPrice(o.tpPrice)}(+${o.tpRoiPct}%/淨+${formatNumber(pfm.netTpProfit)})｜SL ${formatExPrice(o.slPrice)}(-${o.slRoiPct}%/含費-${formatNumber(pfm.netSlLoss)})｜實質RR 1:${o.realRr ?? o.rr}`);
+          lines.push(`  - [${o.planScore}分・${o.priorityLabel}・${o.allocRole || ''}] ${o.title}（距現價 ${o.distPct >= 0 ? '+' : ''}${o.distPct}%・成交率:${o.fillProbLabel || '—'}）｜本金 ${formatNumber(o.margin)}(${o.marginPct}%)｜${o.leverage}x｜TP1 ${formatExPrice(o.tp1Price ?? o.tpPrice)}(+${o.tp1RoiPct ?? o.tpRoiPct}%/RR1:${o.realRr1 ?? o.realRr})｜TP2 ${formatExPrice(o.tp2Price ?? o.tpPrice)}(+${o.tp2RoiPct ?? o.tpRoiPct}%)｜SL ${formatExPrice(o.slPrice)}(-${o.slRoiPct}%/含費-${formatNumber(pfm.netSlLoss)})｜保本觸發 ${formatExPrice(o.beTriggerPrice)}｜打平勝率 ${o.needWinRate ?? '—'}%`);
           lines.push(`    依據：${o.reasons.join('；')}`);
         });
       });
@@ -7030,15 +7493,20 @@
         gamePrices[state.ex.symbol] = state.ex.price;
       }
 
-      // 同步拉取市場情緒（恐慌與貪婪）與三幣資金費率（失敗自動略過，不影響主報告）
+      // 同步拉取市場情緒、資金費率與選填合約持倉比（OI變化／散戶多空比；失敗自動略過）
       const macroPromise = Promise.all([
         fetchFearAndGreed(),
-        Promise.all(symbols.map(async sym => ({ sym, rate: await fetchFundingRate(sym) })))
-      ]).then(([fng, rateArr]) => {
+        Promise.all(symbols.map(async sym => ({ sym, rate: await fetchFundingRate(sym) }))),
+        Promise.all(symbols.map(async sym => ({ sym, pos: await fetchFuturesPositioning(sym) })))
+      ]).then(([fng, rateArr, posArr]) => {
         const fundingMap = {};
+        const positioningMap = {};
         const validRates = [];
         rateArr.forEach(x => {
           if (x.rate != null) { fundingMap[x.sym] = x.rate; validRates.push(x.rate); }
+        });
+        posArr.forEach(x => {
+          if (x.pos) positioningMap[x.sym] = x.pos;
         });
         const avgFunding = validRates.length
           ? validRates.reduce((s, v) => s + v, 0) / validRates.length : null;
@@ -7053,11 +7521,12 @@
           avgFundingPct: avgFunding,
           fundingBias: bias,
           fundingMap,
+          positioningMap,
           updatedAt: Date.now()
         };
       }).catch(() => ({
         fngValue: null, fngPrev: null, fngLabel: '',
-        avgFundingPct: null, fundingBias: '', fundingMap: {}, updatedAt: 0
+        avgFundingPct: null, fundingBias: '', fundingMap: {}, positioningMap: {}, updatedAt: 0
       }));
 
       const items = [];
@@ -7081,16 +7550,35 @@
         ]);
         an.macro = macro;
 
+        const entryStyle = settings.ex.planEntryStyle || 'close';
+        // 先計算 BTC 領頭羊體制與方向，供 ETH / SOL 連動校正
+        let btcContext = null;
+        const btcEntry = fList.find(x => x.sym === 'BTCUSDT');
+        if (btcEntry) {
+          const btcSpot = analyzeSymbolFromCandles(
+            'BTCUSDT', btcEntry.pRes.candles, btcEntry.hRes ? btcEntry.hRes.candles : null,
+            gamePrices.BTCUSDT || null, riskCfg, btcEntry.pRes.source,
+            { tfMode: tf, macro, btcContext: null }
+          );
+          btcContext = {
+            score: btcSpot.score,
+            htfTrend: btcSpot.metrics.htfTrend,
+            regime: btcSpot.metrics.regime
+          };
+        }
+
         fList.forEach(({ sym, pRes, hRes }) => {
           const tfDesc = tf === '4h' ? '近7~14日結構' : tf === '15m' ? '近12~24h結構' : '近2~5日結構';
-          if (!usedSource) usedSource = `${pRes.source}（${tf}＋${htf}＋${tfDesc}）`;
+          if (!usedSource) usedSource = `${pRes.source}（${tf}＋${htf}＋${tfDesc}・多因子）`;
           const spotItem = analyzeSymbolFromCandles(
-            sym, pRes.candles, hRes ? hRes.candles : null, gamePrices[sym] || null, riskCfg, pRes.source
+            sym, pRes.candles, hRes ? hRes.candles : null, gamePrices[sym] || null, riskCfg, pRes.source,
+            { tfMode: tf, macro, btcContext: sym === 'BTCUSDT' ? null : btcContext }
           );
           items.push(spotItem);
           const pg = computePlannedOrdersForSymbol(
             sym, pRes.candles, hRes ? hRes.candles : null,
-            gamePrices[sym] || null, riskCfg, macro, tf, spotItem.score
+            gamePrices[sym] || null, riskCfg, macro, tf, spotItem.score, entryStyle,
+            sym === 'BTCUSDT' ? null : btcContext
           );
           if (pg) plannedOrders.push(pg);
         });
@@ -7108,7 +7596,7 @@
           const spotItem = analyzeSymbolFromDomFallback(sym, domInfo, riskCfg);
           items.push(spotItem);
           const pg = computePlannedOrdersForSymbol(
-            sym, null, null, domInfo?.price || gamePrices[sym] || null, riskCfg, an.macro, tf, spotItem.score
+            sym, null, null, domInfo?.price || gamePrices[sym] || null, riskCfg, an.macro, tf, spotItem.score, settings.ex.planEntryStyle || 'close', null
           );
           if (pg) plannedOrders.push(pg);
         });
@@ -15368,7 +15856,9 @@
     const busyAttr = (an.loading || an.aiLoading || state.ex.busy) ? 'disabled' : '';
     const subTab = cfg.analysisSubTab || 'spot';
 
-    const macroBarHtml = (an.macro.fngValue != null || an.macro.avgFundingPct != null) ? `
+    const posMap = an.macro.positioningMap || {};
+    const btcPos = posMap.BTCUSDT || null;
+    const macroBarHtml = (an.macro.fngValue != null || an.macro.avgFundingPct != null || btcPos) ? `
       <div class="hub-card" style="padding:9px 11px;display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:11.5px">
         <div>
           <span style="color:var(--muted)">市場情緒（恐慌貪婪）</span><br>
@@ -15382,6 +15872,12 @@
           <strong>${an.macro.avgFundingPct != null ? `${an.macro.avgFundingPct >= 0 ? '+' : ''}${an.macro.avgFundingPct.toFixed(3)}%` : '—'}</strong>
           ${an.macro.fundingBias ? `<span class="hub-tag" style="margin-left:3px">${escapeHtml(an.macro.fundingBias)}</span>` : ''}
         </div>
+        ${btcPos ? `
+          <div style="grid-column:1 / -1;border-top:1px dashed var(--border);padding-top:6px;font-size:10.5px;color:var(--muted)">
+            BTC 5h持倉變化：<strong style="color:var(--text)">${btcPos.oiChangePct != null ? `${btcPos.oiChangePct >= 0 ? '+' : ''}${btcPos.oiChangePct}%` : '—'}</strong>
+            ｜全球帳戶多空比：<strong style="color:var(--text)">${btcPos.lsRatio ?? '—'}</strong>${btcPos.lsRatio >= 2.0 ? '（散戶偏多擁擠）' : btcPos.lsRatio != null && btcPos.lsRatio <= 0.65 ? '（散戶偏空擁擠）' : ''}
+          </div>
+        ` : ''}
       </div>
     ` : '';
 
@@ -15468,10 +15964,13 @@
 
               ${showTech ? `
                 <div class="hub-detail-list" style="font-size:11px;color:var(--muted)">
-                  大週期方向：<strong>${escapeHtml(it.metrics.htfTrend)}</strong>
-                  ${it.metrics.rsi != null ? `｜RSI(14)：<strong>${it.metrics.rsi.toFixed(1)}</strong>` : ''}
-                  ${it.metrics.atrPct != null ? `｜波動 ATR：<strong>${it.metrics.atrPct.toFixed(2)}%</strong>` : ''}<br>
-                  ${it.metrics.ema7 != null ? `EMA7=${formatExPrice(it.metrics.ema7)} ／ EMA21=${formatExPrice(it.metrics.ema21)}<br>` : ''}
+                  體制：<strong>${escapeHtml(it.metrics.regimeLabel || '—')}</strong>${it.metrics.adx != null ? ` (ADX ${it.metrics.adx})` : ''}｜大週期：<strong>${escapeHtml(it.metrics.htfTrend)}</strong><br>
+                  ${it.metrics.rsi != null ? `RSI(14)：<strong>${it.metrics.rsi.toFixed(1)}</strong>` : ''}
+                  ${it.metrics.atrPct != null ? `｜ATR：<strong>${it.metrics.atrPct.toFixed(2)}%</strong>` : ''}
+                  ${it.metrics.expectedSwingPct != null ? `｜預期振幅：<strong>${it.metrics.expectedSwingPct}%</strong>` : ''}<br>
+                  ${it.metrics.obvBias ? `量能 OBV：${it.metrics.obvBias === 'up' ? '偏多' : it.metrics.obvBias === 'down' ? '偏空' : '持平'}` : ''}
+                  ${it.metrics.rsiDiv ? `｜RSI背離：<strong>${it.metrics.rsiDiv === 'bull' ? '底背離↑' : '頂背離↓'}</strong>` : ''}
+                  ${it.metrics.compressionLabel ? `｜${escapeHtml(it.metrics.compressionLabel)}` : ''}<br>
                   近期支撐：${formatExPrice(it.supportPrice)} ／ 近期壓力：${formatExPrice(it.resistPrice)}
                 </div>
               ` : ''}
@@ -15542,29 +16041,31 @@
       ${planRankingHtml}
 
       <div style="font-size:11px;color:var(--muted);margin-bottom:8px;padding:0 2px;line-height:1.5">
-        點位與評分已同步跟隨上方 <strong>${escapeHtml(curTfLabel)}</strong> 週期切換，止盈／止損價直接由統一夾值後的 ROI% 反推（避免高波動時卡片 % 與實際填價不一致）。
+        目前採 <strong>${escapeHtml(curTfLabel)}</strong>＋<strong>${escapeHtml(cfg.planEntryStyle === 'deep' ? '深水接針' : cfg.planEntryStyle === 'balanced' ? '標準波段' : '貼近快成交')}</strong>＋預設填入 <strong>${cfg.planTpMode === 'tp2' ? 'TP2 波段目標' : 'TP1 穩健鎖利'}</strong>（過夜關 Safari 時由遊戲伺服器執行原生 TP/SL，優先用 TP1 較不易賺變虧）。
       </div>
 
       ${an.plannedOrders.map((pg, gIdx) => `
         <div class="hub-card">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">
-            <div>
+            <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap">
               <strong style="font-size:14.5px">${escapeHtml(pg.ticker)}</strong>
               <span class="hub-tag">${escapeHtml(pg.tfMode === '4h' ? '1d' : pg.tfMode === '15m' ? '1h' : '4h')} ${escapeHtml(pg.htfTrend)}</span>
+              ${pg.regimeLabel ? `<span class="hub-tag ${pg.regime === 'trend' ? 'exact' : pg.regime === 'range' ? 'near' : ''}">${escapeHtml(pg.regimeLabel)}${pg.adx != null ? ` ${pg.adx}` : ''}</span>` : ''}
               ${pg.fundingRate != null ? `<span class="hub-tag">費率 ${pg.fundingRate >= 0 ? '+' : ''}${pg.fundingRate.toFixed(3)}%</span>` : ''}
             </div>
-            <div style="font-size:11.5px;color:var(--muted);text-align:right">
+            <div style="font-size:11.5px;color:var(--muted);text-align:right;flex:none">
               現價 <strong style="color:var(--text)">${formatExPrice(pg.price)}</strong>
             </div>
           </div>
           <div style="font-size:10.5px;color:var(--muted);margin-bottom:8px">
-            ${escapeHtml(pg.rangeLabel || '48h 區間')}：${formatExPrice(pg.lowRange ?? pg.low48h)} ～ ${formatExPrice(pg.highRange ?? pg.high48h)}｜${escapeHtml(pg.rangeNote)}
+            ${escapeHtml(pg.rangeLabel || '區間')}：${formatExPrice(pg.lowRange ?? pg.low48h)} ～ ${formatExPrice(pg.highRange ?? pg.high48h)}${pg.expectedSwingPct ? `｜預期振幅 ±${pg.expectedSwingPct}%` : ''}｜${escapeHtml(pg.rangeNote)}
           </div>
 
           ${pg.orders.map((o, oIdx) => {
             const isShort = o.side === 'short';
             const priCls = (o.priority === 'top' || o.priority === 'primary') ? 'exact' : o.priority === 'defensive' ? 'none' : 'near';
             const sp = o.scoreParts;
+            const useTp2 = o.activeTpMode === 'tp2';
             return `
               <div style="background:var(--surface-2);border-left:3px solid ${isShort ? 'var(--danger)' : 'var(--success)'};border-radius:10px;padding:9px 10px;margin-bottom:${oIdx === 0 ? '8px' : '0'}">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px">
@@ -15573,31 +16074,35 @@
                 </div>
                 ${sp ? `
                   <div style="font-size:10px;color:var(--muted);margin-bottom:5px;line-height:1.4">
-                    評分明細：趨勢 ${sp.trend}/28・共振 ${sp.confluence}/24・距離 ${sp.distance}/16・情緒費率 ${sp.sentiment}/16・RR動能 ${sp.rrMomentum}/16${o.allocRole ? `｜<strong style="color:var(--accent)">${escapeHtml(o.allocRole)}</strong>` : ''}
+                    趨勢 ${sp.trend}/26・共振 ${sp.confluence}/22・可達 ${sp.distance}/20・情緒 ${sp.sentiment}/16・動能 ${sp.rrMomentum}/16${o.allocRole ? `｜<strong style="color:var(--accent)">${escapeHtml(o.allocRole)}</strong>` : ''}
                   </div>
                 ` : ''}
                 <div style="font-size:11px;color:var(--muted);margin-bottom:6px">
-                  距現價 <strong style="color:var(--text)">${o.distPct >= 0 ? '+' : ''}${o.distPct}%</strong> ｜ 槓桿 <strong style="color:var(--text)">${o.leverage}x</strong>${o.levReason ? `（${escapeHtml(o.levReason)}）` : ''} ｜ 本金 <strong style="color:var(--accent)">${o.margin >= 10000 ? `${formatNumber(o.margin)} (${o.marginPct}%)` : '—'}</strong>
+                  距現價 <strong style="color:var(--text)">${o.distPct >= 0 ? '+' : ''}${o.distPct}%</strong>${o.fillProbLabel ? `（成交率：<strong style="color:${o.fillProbLabel.startsWith('高') ? 'var(--success)' : o.fillProbLabel.startsWith('中') ? 'var(--warn)' : 'var(--danger)'}">${escapeHtml(o.fillProbLabel)}</strong>）` : ''} ｜ 槓桿 <strong style="color:var(--text)">${o.leverage}x</strong> ｜ 本金 <strong style="color:var(--accent)">${o.margin >= 10000 ? `${formatNumber(o.margin)} (${o.marginPct}%)` : '—'}</strong>
                 </div>
                 ${(() => {
                   const pfm = calcFeeMeta(o.margin || 0, o.leverage, o.tpRoiPct, o.slRoiPct);
+                  const fm1 = calcFeeMeta(o.margin || 0, o.leverage, o.tp1RoiPct ?? o.tpRoiPct, o.slRoiPct);
+                  const fm2 = calcFeeMeta(o.margin || 0, o.leverage, o.tp2RoiPct ?? o.tpRoiPct, o.slRoiPct);
                   return `
-                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:11.5px;margin-bottom:5px">
-                      <div>
-                        <span style="color:var(--muted)">止盈價 (TP)</span><br>
-                        <strong class="hub-pnl-pos">${formatExPrice(o.tpPrice)}</strong>
-                        <span style="font-size:10.5px;color:var(--success)"> (+${o.tpRoiPct}%)</span>
-                        ${o.margin >= 10000 ? `<div style="font-size:10px;color:var(--success)">淨賺 ~+${formatCompactPrice(pfm.netTpProfit)}（淨+${pfm.netTpRoi}%）</div>` : ''}
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:11px;margin-bottom:5px">
+                      <div style="padding:5px 6px;border-radius:7px;background:${!useTp2 ? 'var(--success-soft)' : 'transparent'};border:1px solid ${!useTp2 ? 'var(--success)' : 'var(--border)'}">
+                        <span style="color:var(--muted)">TP1 穩健鎖利${!useTp2 ? '（填入預設）' : ''}</span><br>
+                        <strong class="hub-pnl-pos">${formatExPrice(o.tp1Price ?? o.tpPrice)}</strong>
+                        <span style="font-size:10px;color:var(--success)"> (+${o.tp1RoiPct ?? o.tpRoiPct}%)</span>
+                        ${o.margin >= 10000 ? `<div style="font-size:9.5px;color:var(--success)">淨 +${formatCompactPrice(fm1.netTpProfit)}（RR 1:${o.realRr1 ?? o.realRr}）</div>` : ''}
                       </div>
-                      <div>
-                        <span style="color:var(--muted)">止損價 (SL)</span><br>
-                        <strong class="hub-pnl-neg">${formatExPrice(o.slPrice)}</strong>
-                        <span style="font-size:10.5px;color:var(--danger)"> (-${o.slRoiPct}%)</span>
-                        ${o.margin >= 10000 ? `<div style="font-size:10px;color:var(--danger)">含費虧 ~-${formatCompactPrice(pfm.netSlLoss)}</div>` : ''}
+                      <div style="padding:5px 6px;border-radius:7px;background:${useTp2 ? 'var(--success-soft)' : 'transparent'};border:1px solid ${useTp2 ? 'var(--success)' : 'var(--border)'}">
+                        <span style="color:var(--muted)">TP2 波段目標${useTp2 ? '（填入預設）' : ''}</span><br>
+                        <strong class="hub-pnl-pos">${formatExPrice(o.tp2Price ?? o.tpPrice)}</strong>
+                        <span style="font-size:10px;color:var(--success)"> (+${o.tp2RoiPct ?? o.tpRoiPct}%)</span>
+                        ${o.margin >= 10000 ? `<div style="font-size:9.5px;color:var(--success)">淨 +${formatCompactPrice(fm2.netTpProfit)}（RR 1:${o.realRr2 ?? o.realRr}）</div>` : ''}
                       </div>
                     </div>
-                    <div style="font-size:10.5px;color:var(--muted);padding-top:4px;margin-bottom:5px;border-top:1px dashed var(--border)">
-                      來回費 ${o.margin >= 10000 ? `<strong>~${formatCompactPrice(pfm.roundTripFee)}</strong>（${pfm.breakEvenRoi}%）` : `${pfm.breakEvenRoi}%`}｜回本 <strong style="color:var(--warn)">+${pfm.breakEvenRoi}%</strong>｜實質RR <strong style="color:var(--text)">1:${o.realRr ?? o.rr}</strong>
+                    <div style="font-size:10.5px;color:var(--muted);padding-top:4px;margin-bottom:4px;border-top:1px dashed var(--border);line-height:1.5">
+                      SL：<strong class="hub-pnl-neg">${formatExPrice(o.slPrice)} (-${o.slRoiPct}%)</strong>${o.margin >= 10000 ? ` 含費虧~-${formatCompactPrice(pfm.netSlLoss)}` : ''}
+                      ｜來回費 ${pfm.breakEvenRoi}%｜打平需勝率 <strong style="color:var(--text)">${o.needWinRate ?? '—'}%</strong>
+                      ${o.beTriggerPrice ? `<br>保本提醒：到 <strong style="color:var(--accent)">${formatExPrice(o.beTriggerPrice)} (+${o.beTriggerRoiPct}%)</strong> 可把 SL 拉至成本 ${formatExPrice(o.bePrice)}` : ''}
                     </div>
                   `;
                 })()}
@@ -15612,7 +16117,7 @@
                 <div style="display:flex;gap:6px">
                   <button type="button" class="hub-btn-sm" data-plan-copy="${gIdx}:${oIdx}">複製點位</button>
                   <button type="button" class="hub-btn-sm ${isShort ? 'danger' : 'active'}" style="flex:1;padding:6px" data-plan-fill="${gIdx}:${oIdx}" ${busyAttr}>
-                    ${isShort ? '填入遊戲預約買空' : '填入遊戲預約買多'}
+                    ${isShort ? '填入預約買空' : '填入預約買多'}（${useTp2 ? 'TP2' : 'TP1'}）
                   </button>
                 </div>
               </div>
@@ -15647,12 +16152,30 @@
           </div>
         </div>
 
-        <div class="hub-field">
-          <label>分析週期（即時建議與推薦計畫委託同步切換）</label>
+        <div class="hub-field" style="margin-bottom:8px">
+          <label>分析週期（搭配高一級趨勢＋體制辨識）</label>
           <div class="hub-seg" data-an-tf>
             <button type="button" data-val="15m" class="${cfg.analysisTimeframe === '15m' ? 'active' : ''}">15分（短線）</button>
             <button type="button" data-val="1h" class="${cfg.analysisTimeframe === '1h' ? 'active' : ''}">1小時（波段）</button>
             <button type="button" data-val="4h" class="${cfg.analysisTimeframe === '4h' ? 'active' : ''}">4小時（中線）</button>
+          </div>
+        </div>
+
+        <div class="hub-form-grid" style="margin-top:0">
+          <div class="hub-field">
+            <label>掛單距離（獨立控制成交率）</label>
+            <div class="hub-seg" data-an-entry>
+              <button type="button" data-val="close" style="padding:5px 2px;font-size:11px" class="${(cfg.planEntryStyle || 'close') === 'close' ? 'active' : ''}">貼近快買</button>
+              <button type="button" data-val="balanced" style="padding:5px 2px;font-size:11px" class="${cfg.planEntryStyle === 'balanced' ? 'active' : ''}">標準</button>
+              <button type="button" data-val="deep" style="padding:5px 2px;font-size:11px" class="${cfg.planEntryStyle === 'deep' ? 'active' : ''}">深水接針</button>
+            </div>
+          </div>
+          <div class="hub-field">
+            <label>預設止盈目標（填入遊戲用）</label>
+            <div class="hub-seg" data-an-tpmode>
+              <button type="button" data-val="tp1" style="padding:5px 2px;font-size:11px" class="${(cfg.planTpMode || 'tp1') === 'tp1' ? 'active' : ''}">TP1 鎖利</button>
+              <button type="button" data-val="tp2" style="padding:5px 2px;font-size:11px" class="${cfg.planTpMode === 'tp2' ? 'active' : ''}">TP2 波段</button>
+            </div>
           </div>
         </div>
 
@@ -15773,6 +16296,24 @@
       });
     });
 
+    el.querySelectorAll('[data-an-entry] button').forEach(b => {
+      b.addEventListener('click', () => {
+        settings.ex.planEntryStyle = b.dataset.val;
+        saveSettings();
+        if (state.ex.analysis.items.length) runExchangeAnalysis(false);
+        else renderExchangeAnalysis();
+      });
+    });
+
+    el.querySelectorAll('[data-an-tpmode] button').forEach(b => {
+      b.addEventListener('click', () => {
+        settings.ex.planTpMode = b.dataset.val;
+        saveSettings();
+        if (state.ex.analysis.items.length) runExchangeAnalysis(false);
+        else renderExchangeAnalysis();
+      });
+    });
+
     el.querySelector('[data-an-act="run-a"]')?.addEventListener('click', () => runExchangeAnalysis(true));
     el.querySelector('[data-an-act="run-b"]')?.addEventListener('click', () => runPlanBAiAnalysis());
     el.querySelector('[data-an-act="toggle-key"]')?.addEventListener('click', () => {
@@ -15855,7 +16396,7 @@
         const [gIdx, oIdx] = btn.dataset.planCopy.split(':').map(Number);
         const o = state.ex.analysis.plannedOrders[gIdx]?.orders?.[oIdx];
         if (!o) return;
-        const txt = `${o.symbol} ${o.side === 'short' ? '預約買空' : '預約買多'}｜觸發價 ${o.triggerPrice}｜槓桿 ${o.leverage}x｜本金 ${o.margin}｜止盈價 ${o.tpPrice}(+${o.tpRoiPct}%)｜止損價 ${o.slPrice}(-${o.slRoiPct}%)`;
+        const txt = `${o.symbol} ${o.side === 'short' ? '預約買空' : '預約買多'}｜觸發價 ${o.triggerPrice} (${o.distPct >= 0 ? '+' : ''}${o.distPct}%)｜槓桿 ${o.leverage}x｜本金 ${o.margin}｜TP1 ${o.tp1Price ?? o.tpPrice}(+${o.tp1RoiPct ?? o.tpRoiPct}%)｜TP2 ${o.tp2Price ?? o.tpPrice}(+${o.tp2RoiPct ?? o.tpRoiPct}%)｜SL ${o.slPrice}(-${o.slRoiPct}%)｜保本觸發 ${o.beTriggerPrice ?? '—'}`;
         if (navigator.clipboard?.writeText) {
           navigator.clipboard.writeText(txt).then(() => {
             setStatus(`已複製 ${o.ticker} 計畫委託點位`);

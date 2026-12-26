@@ -1,6 +1,6 @@
 {
-  "version": "3.0.4",
-  "note": "交易所分析升級：投資一定有風險，基金投資有賺有賠，申購前應詳閱公開說明書！計畫委託同步支援 15m/1h/4h 週期（4h看4h+1d）、統一 TP/SL 價格與 ROI 夾值並防強平、強化積極模式（RR 2.1/25x 門檻放寬）、新增進攻模式（≤80%・50x）及 0～100 掛單評分與資金優先投注排行",
+  "version": "3.0.5",
+  "note": "交易所分析調校：修正止盈判斷標準。新增掛單距離切換（預設貼近快成交）與局部轉折/均線回測權重、升級體制自適應多因子模型（ADX/OBV/背離/影線/BTC連動/選填OI與多空比）、新增 TP1穩健鎖利／TP2波段延伸雙目標＋保本提醒＋成交機率與打平勝率",
   "url": "https://raw.githubusercontent.com/lilchickennn/SZG_Assistant/main/szg-helper.user.js",
   "cdnUrl": "https://cdn.jsdelivr.net/gh/lilchickennn/SZG_Assistant@main/szg-helper.user.js",
   "pagesUrl": "https://lilchickennn.github.io/SZG_Assistant/szg-helper.user.js"
